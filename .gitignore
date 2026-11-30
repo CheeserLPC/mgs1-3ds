@@ -1,0 +1,23 @@
+# Build outputs
+build-3ds/
+*.3dsx
+*.cia
+*.elf
+*.smdh
+*.bnr
+*.icn
+__pycache__/
+*.log
+
+# Retail disc dumps, lifted C outputs & extracted copyrighted assets
+discs/
+assets/
+src/recomp/
+*.bin
+*.cue
+*.iso
+*.mcr
+SLPM_862.*
+STAGE.DIR
+SYSTEM.CNF
+banner.wav
