@@ -383,6 +383,7 @@ static C3D_Tex *get_psx_texture(u16 tpage, u16 clut, u8 u0, u8 v0, u16 w, u16 h,
     if (h == 0) h = 1;
     if (w > 256) w = 256;
     if (h > 256) h = 256;
+    tpage &= 0x019FU; /* Ignore ABR blend mode bits so shared textures reuse one cache slot */
 
     int tp = (tpage >> 7) & 3;
     if (tp == 2 && ((tpage & 0x0F) << 6) < 640 && (((tpage >> 4) & 1) << 8) == 0) {
@@ -1932,7 +1933,7 @@ static int render_ot_packet_one(const u32 *pkt, int len)
             float inv_tw = 1.0f, inv_th = 1.0f;
             C3D_Tex *tex = NULL;
             float u_left, u_right, v_top, v_bot;
-            if ((rw >= 64U || rh >= 64U) &&
+            if ((rw >= 64U && rh >= 64U) &&
                 (u32)u0 + (u32)rw <= 256U && (u32)v0 + (u32)rh <= 256U) {
                 tex = get_psx_texture(sDrawTpage, clut, 0, 0, 256, 256, &inv_tw, &inv_th);
                 u_left  = (float)u0 * inv_tw;

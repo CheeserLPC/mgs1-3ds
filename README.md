@@ -1,6 +1,6 @@
 # Metal Gear Solid: Integral — New 3DS Static Recompilation
 
-> **Status: Alpha** — This is an early alpha static recompilation of the PlayStation 1 game *Metal Gear Solid: Integral* (`SLPM_862.47`) running natively on the **New Nintendo 3DS**. Title screen, opening demo, cutscenes, core 3D gameplay, Codec, audio streaming, and memory card saves are working on New 3DS hardware, though edge-case bugs and performance rough edges may still occur.
+> **Status: Alpha (Active Development)** — This is an early alpha static recompilation of the PlayStation 1 game *Metal Gear Solid: Integral* (`SLPM_862.47`) running natively on the **New Nintendo 3DS**. The project is in active development—title screen, opening demo, cutscenes, core 3D gameplay, Codec, audio streaming, and memory card saves are working on New 3DS hardware, but **bugs, crashes, visual quirks, and performance rough edges may occur**.
 
 **No copyrighted game assets, prebuilt binaries, or lifted game C sources are included** in this repository—you must extract and lift from your own disc dump of *Metal Gear Solid: Integral* to build the `.3dsx` / `.cia`.
 
@@ -22,6 +22,14 @@
 - **44.1 kHz `ndsp` Audio:** 24-voice PS1 SPU ADPCM mixer with ADSR, hardware reverb, and CD-XA streaming, backed by 64 NDSP wavebufs (~185 ms cushion) and BIOS IRQ/critical-section synchronization.
 - **Asynchronous Core 1 CD Prefetch Cache:** 4-slot × 32-sector (~300 KB) read-ahead ring cache on Core 1 eliminates synchronous SD card stalls during opening demo and cutscene streaming.
 - **DualShock Analog & 3DS System Integration:** Maps Circle Pad (`L3`), C-Stick (`R3`), D-Pad, face buttons, `L`/`R`, and `ZL`/`ZR`; supports safe HOME menu exit, SD card Memory Card saves (`mgs1_mc1.mcr`), and a toggleable bottom-screen FPS counter (`L + R`).
+
+---
+
+## Planned Features
+
+- **Texture Wobbling Fixes (Sub-Pixel GTE Precision):** Higher-precision vertex projection to eliminate PlayStation 1 integer-coordinate polygon jitter and affine texture warping.
+- **Stereoscopic 3D:** Dual-eye 3D rendering (`800×240`) utilizing the New 3DS 3D slider.
+- **Bottom-Screen Radar:** Dedicated bottom-screen tactical radar display.
 
 ---
 
