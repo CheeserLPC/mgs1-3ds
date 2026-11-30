@@ -814,7 +814,20 @@ static void compute_cur_scissor(bool *out_on, u16 *out_l, u16 *out_t, u16 *out_r
     int gy1 = (int)sDrawAreaY1 - fby + 1;
     int aw = gx1 - gx0;
     int ah = gy1 - gy0;
-    if (aw <= 0 || ah <= 0 || (aw >= (int)sDispW - 2 && ah >= (int)sDispVisH - 2)) {
+    if (aw <= 0 || ah <= 0) {
+        *out_on = false;
+        *out_l = *out_t = *out_r = *out_b = 0;
+        return;
+    }
+    if (sDispW == 320 && gx0 <= 1 && gx1 >= 319) {
+        if (gy0 <= 1 && (gy1 >= 223 || gy1 >= (int)sDispVisH - 1)) {
+            *out_on = false;
+            *out_l = *out_t = *out_r = *out_b = 0;
+            return;
+        }
+        gx0 = -40;
+        gx1 = 360;
+    } else if (aw >= (int)sDispW - 2 && ah >= (int)sDispVisH - 2) {
         *out_on = false;
         *out_l = *out_t = *out_r = *out_b = 0;
         return;
@@ -1682,11 +1695,11 @@ static int render_ot_packet_one(const u32 *pkt, int len)
         float y0 = (float)(fy - fby);
         float x1 = x0 + (float)fw;
         float y1 = y0 + (float)fh;
-        if (sDispW == 320 && x0 >= -1.0f && x0 <= 1.0f && x1 >= 319.0f && x1 <= 321.0f) {
-            x0 = -40.0f;
-            x1 = 360.0f;
-            if (y0 <= 1.0f) y0 = sProjTop;
-            if (y1 >= (float)sDispVisH - 1.0f) y1 = sProjBottom;
+        if (sDispW == 320 && x0 <= 4.0f && x1 >= 316.0f) {
+            x0 = fminf(x0, -40.0f);
+            x1 = fmaxf(x1, 360.0f);
+            if (y0 <= 4.0f) y0 = sProjTop;
+            if (y1 >= 222.0f) y1 = sProjBottom;
         }
         u32 rgba = psx_bgr_to_rgba(w0, 255);
         int start = sVtxCount;
@@ -1798,13 +1811,12 @@ static int render_ot_packet_one(const u32 *pkt, int len)
             }
         }
 
-        if (!is_tex && is_quad && sDispW == 320 &&
-            min_x >= -1.0f && min_x <= 1.0f && max_x >= 319.0f && max_x <= 321.0f) {
+        if (!is_tex && is_quad && sDispW == 320 && min_x <= 4.0f && max_x >= 316.0f) {
             for (int k = 0; k < nverts; k++) {
-                if (px[k] <= 1.0f) px[k] = -40.0f;
-                else if (px[k] >= 319.0f) px[k] = 360.0f;
-                if (py[k] <= 1.0f) py[k] = sProjTop;
-                else if (py[k] >= (float)sDispVisH - 1.0f) py[k] = sProjBottom;
+                if (px[k] <= 4.0f) px[k] = fminf(px[k], -40.0f);
+                else if (px[k] >= 316.0f) px[k] = fmaxf(px[k], 360.0f);
+                if (py[k] <= 4.0f) py[k] = sProjTop;
+                else if (py[k] >= 222.0f) py[k] = sProjBottom;
             }
         }
 
@@ -1958,11 +1970,11 @@ static int render_ot_packet_one(const u32 *pkt, int len)
             emit_vbo_vtx_rgba(&v[5], x0, y1, rgba, u_left,  v_bot);
             record_batch(start, 6, blend_mode, 2, tex);
         } else {
-            if (sDispW == 320 && x0 >= -1.0f && x0 <= 1.0f && x1 >= 319.0f && x1 <= 321.0f) {
-                x0 = -40.0f;
-                x1 = 360.0f;
-                if (y0 <= 1.0f) y0 = sProjTop;
-                if (y1 >= (float)sDispVisH - 1.0f) y1 = sProjBottom;
+            if (sDispW == 320 && x0 <= 4.0f && x1 >= 316.0f) {
+                x0 = fminf(x0, -40.0f);
+                x1 = fmaxf(x1, 360.0f);
+                if (y0 <= 4.0f) y0 = sProjTop;
+                if (y1 >= 222.0f) y1 = sProjBottom;
             }
             int start = sVtxCount;
             GfxVtx *v = vbo + start;
