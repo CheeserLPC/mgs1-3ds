@@ -2,7 +2,7 @@
 
 > **Status: Alpha (Active Development)** — This is an early alpha static recompilation of the PlayStation 1 game *Metal Gear Solid: Integral* (`SLPM_862.47`) running natively on the **New Nintendo 3DS**. The project is in active development—title screen, opening demo, cutscenes, core 3D gameplay, Codec, audio streaming, and memory card saves are working on New 3DS hardware, but **bugs, crashes, visual quirks, and performance rough edges may occur**.
 
-**No copyrighted game assets, prebuilt binaries, or lifted game C sources are included** in this repository—you must extract and lift from your own disc dump of *Metal Gear Solid: Integral* to build the `.3dsx` / `.cia`.
+**No copyrighted game assets, prebuilt binaries, or lifted game C sources are included** in this repository—you must extract and lift from your own *legally obtained* disc dump of *Metal Gear Solid: Integral* to build the `.3dsx` / `.cia`.
 
 ---
 
