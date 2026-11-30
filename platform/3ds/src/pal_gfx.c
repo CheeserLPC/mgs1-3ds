@@ -208,6 +208,7 @@ static const u8 kRowBase32[8] = { 0, 1, 4, 5, 16, 17, 20, 21 };
 typedef struct {
     bool    used;
     bool    dirty;
+    bool    dirty_full;
     bool    has_clut;
     bool    all_zero;
     bool    zero_tiles_valid;
@@ -218,6 +219,7 @@ typedef struct {
     u16     tex_w, tex_h;
     u16     px0, py0, px1, py1;
     u16     cx0, cy0, cx1, cy1;
+    u16     dirty_x0, dirty_y0, dirty_x1, dirty_y1;
     s16     hash_next;
     u32     vram_gen;
     u32     last_used;
@@ -233,7 +235,7 @@ static int sActiveSlotCount = 0;
 static s16 sTexHash[TEX_HASH_SIZE];
 static bool sTexHashInit = false;
 static u32 sFrameCounter = 1;
-static bool sHaveFbTex = false;
+static u32 sFbTexFrame = 0;
 
 static void ensure_tex_hash(void)
 {
@@ -281,18 +283,48 @@ static void invalidate_vram_rect_ex(int x, int y, int w, int h, bool is_zero_cle
 
     for (int idx = 0; idx < sActiveSlotCount; idx++) {
         TexCacheEntry *e = &sTexCache[sActiveSlots[idx]];
-        if (!e->used || e->dirty) continue;
+        if (!e->used || (e->dirty && e->dirty_full)) continue;
         if (is_zero_clear && e->all_zero && !e->has_clut) continue;
         if (wraps || e->px1 >= 1024 || e->py1 >= 512 || (e->has_clut && e->cx1 >= 1024)) {
             e->dirty = true;
-            continue;
-        }
-        if (rx0 <= e->px1 && rx1 >= e->px0 && ry0 <= e->py1 && ry1 >= e->py0) {
-            e->dirty = true;
+            e->dirty_full = true;
             continue;
         }
         if (e->has_clut && rx0 <= e->cx1 && rx1 >= e->cx0 && ry0 <= e->cy1 && ry1 >= e->cy0) {
             e->dirty = true;
+            e->dirty_full = true;
+            continue;
+        }
+        if (rx0 <= e->px1 && rx1 >= e->px0 && ry0 <= e->py1 && ry1 >= e->py0) {
+            int ix0 = (rx0 > (int)e->px0) ? rx0 : (int)e->px0;
+            int iy0 = (ry0 > (int)e->py0) ? ry0 : (int)e->py0;
+            int ix1 = (rx1 < (int)e->px1) ? rx1 : (int)e->px1;
+            int iy1 = (ry1 < (int)e->py1) ? ry1 : (int)e->py1;
+            int tp = (e->tpage >> 7) & 3;
+            int shift = (tp == 0) ? 2 : ((tp == 1) ? 1 : 0);
+            int tpage_x = (e->tpage & 0x0F) << 6;
+            int tpage_y = ((e->tpage >> 4) & 1) << 8;
+            int tx0 = ((ix0 - tpage_x) << shift) - (int)e->u0;
+            int tx1 = (((ix1 - tpage_x + 1) << shift) - 1) - (int)e->u0;
+            int ty0 = (iy0 - tpage_y) - (int)e->v0;
+            int ty1 = (iy1 - tpage_y) - (int)e->v0;
+            if (tx0 < 0) tx0 = 0;
+            if (ty0 < 0) ty0 = 0;
+            if (tx1 >= (int)e->w) tx1 = (int)e->w - 1;
+            if (ty1 >= (int)e->h) ty1 = (int)e->h - 1;
+            if (!e->dirty) {
+                e->dirty = true;
+                e->dirty_full = false;
+                e->dirty_x0 = (u16)tx0;
+                e->dirty_y0 = (u16)ty0;
+                e->dirty_x1 = (u16)tx1;
+                e->dirty_y1 = (u16)ty1;
+            } else {
+                if ((u16)tx0 < e->dirty_x0) e->dirty_x0 = (u16)tx0;
+                if ((u16)ty0 < e->dirty_y0) e->dirty_y0 = (u16)ty0;
+                if ((u16)tx1 > e->dirty_x1) e->dirty_x1 = (u16)tx1;
+                if ((u16)ty1 > e->dirty_y1) e->dirty_y1 = (u16)ty1;
+            }
         }
     }
 }
@@ -387,7 +419,7 @@ static C3D_Tex *get_psx_texture(u16 tpage, u16 clut, u8 u0, u8 v0, u16 w, u16 h,
 
     int tp = (tpage >> 7) & 3;
     if (tp == 2 && ((tpage & 0x0F) << 6) < 640 && (((tpage >> 4) & 1) << 8) == 0) {
-        sHaveFbTex = true;
+        sFbTexFrame = sFrameCounter;
     }
     u16 effective_clut = (tp >= 2) ? 0 : clut;
     u32 hkey = tex_hash_key(tpage, effective_clut, u0, v0, w, h);
@@ -404,8 +436,8 @@ static C3D_Tex *get_psx_texture(u16 tpage, u16 clut, u8 u0, u8 v0, u16 w, u16 h,
                 *out_inv_th = e->inv_th;
                 return &e->tex;
             }
-            if (e->last_used == sFrameCounter || (sFrameCounter - e->last_used) <= 1U) {
-                /* Referenced by an active/in-flight frame; unlink so a fresh slot is used */
+            if (e->last_used == sFrameCounter) {
+                /* Already referenced by a batch in this frame; unlink so a fresh slot is used */
                 tex_hash_remove(idx);
                 break;
             }
@@ -422,7 +454,7 @@ static C3D_Tex *get_psx_texture(u16 tpage, u16 clut, u8 u0, u8 v0, u16 w, u16 h,
             u32 oldest = 0xFFFFFFFFU;
             for (int i = 0; i < TEX_CACHE_SIZE; i++) {
                 if (sTexCache[i].used &&
-                    (sFrameCounter - sTexCache[i].last_used) > 1U &&
+                    sTexCache[i].last_used != sFrameCounter &&
                     sTexCache[i].last_used < oldest) {
                     oldest = sTexCache[i].last_used;
                     evict = i;
@@ -442,8 +474,8 @@ static C3D_Tex *get_psx_texture(u16 tpage, u16 clut, u8 u0, u8 v0, u16 w, u16 h,
                 slot = i;
                 break;
             }
-            /* Never evict a texture already referenced by a batch in the current/in-flight frame */
-            if ((sFrameCounter - sTexCache[i].last_used) > 1U && sTexCache[i].last_used < oldest) {
+            /* Never evict a texture already referenced by a batch in the current frame */
+            if (sTexCache[i].last_used != sFrameCounter && sTexCache[i].last_used < oldest) {
                 oldest = sTexCache[i].last_used;
                 slot = i;
             }
@@ -515,7 +547,21 @@ static C3D_Tex *get_psx_texture(u16 tpage, u16 clut, u8 u0, u8 v0, u16 w, u16 h,
     u32 nz32 = 0;
     u16 nz16 = 0;
 
-    for (u32 ty = 0; ty < tiles_y; ty++) {
+    bool partial = same_entry && !e->dirty_full && e->zero_tiles_valid;
+    u32 ty_start = 0, ty_end = tiles_y - 1U;
+    u32 tx_start = 0, tx_end = tiles_x - 1U;
+    if (partial) {
+        ty_start = e->dirty_y0 >> 3;
+        ty_end   = e->dirty_y1 >> 3;
+        tx_start = e->dirty_x0 >> 3;
+        tx_end   = e->dirty_x1 >> 3;
+        if (ty_end >= tiles_y) ty_end = tiles_y - 1U;
+        if (tx_end >= tiles_x) tx_end = tiles_x - 1U;
+        if (ty_start > ty_end) ty_start = ty_end;
+        if (tx_start > tx_end) tx_start = tx_end;
+    }
+
+    for (u32 ty = ty_start; ty <= ty_end; ty++) {
         u16 base_py = (u16)(ty << 3);
         if (base_py >= h) {
             if (!e->zero_tiles_valid) {
@@ -527,7 +573,7 @@ static C3D_Tex *get_psx_texture(u16 tpage, u16 clut, u8 u0, u8 v0, u16 w, u16 h,
             continue;
         }
         bool full_y = ((u32)base_py + 8U <= h);
-        for (u32 tx = 0; tx < tiles_x; tx++) {
+        for (u32 tx = tx_start; tx <= tx_end; tx++) {
             u32 tile_idx = ty * tiles_x + tx;
             u16 *tile = dst + (tile_idx << 6);
             u16 base_px = (u16)(tx << 3);
@@ -712,7 +758,8 @@ static C3D_Tex *get_psx_texture(u16 tpage, u16 clut, u8 u0, u8 v0, u16 w, u16 h,
             set_zero_tile_bit(e->zero_tiles, tile_idx, tile_nz16 == 0);
         }
     }
-    GSPGPU_FlushDataCache(dst, (u32)tw * th * 2U);
+    GSPGPU_FlushDataCache(dst + (ty_start * tiles_x << 6),
+                          (ty_end - ty_start + 1U) * tiles_x * 128U);
 
     if (!e->used) {
         e->used = true;
@@ -722,7 +769,12 @@ static C3D_Tex *get_psx_texture(u16 tpage, u16 clut, u8 u0, u8 v0, u16 w, u16 h,
         }
     }
     e->dirty = false;
-    e->all_zero = ((nz32 | nz16) == 0);
+    e->dirty_full = false;
+    if (!partial) {
+        e->all_zero = ((nz32 | nz16) == 0);
+    } else if ((nz32 | nz16) != 0) {
+        e->all_zero = false;
+    }
     e->zero_tiles_valid = true;
     e->tpage = tpage;
     e->clut = effective_clut;
@@ -994,9 +1046,7 @@ void pal_gfx_end_frame(void)
     if (sBatchCount == 0) {
         return;
     }
-    if (!C3D_FrameBegin(C3D_FRAME_NONBLOCK)) {
-        return;
-    }
+    C3D_FrameBegin(0);
 
     C3D_RenderTargetClear(sTopTarget, C3D_CLEAR_COLOR, 0x000000FFU, 0);
     C3D_FrameDrawOn(sTopTarget);
@@ -1629,7 +1679,7 @@ static void vram_mirror_rect(int vx, int vy, int rw, int rh, bool is_tex, bool i
         }
     }
 
-    if (sHaveFbTex) {
+    if (sFbTexFrame != 0 && (sFrameCounter - sFbTexFrame) <= 2U) {
         invalidate_vram_rect(x0, y0, x1 - x0, y1 - y0);
     }
 }
@@ -1936,7 +1986,7 @@ static int render_ot_packet_one(const u32 *pkt, int len)
         if ((sDrawOffX == 0 || sDrawOffX == 320) && sDrawOffY == 0) {
             int vx = sDrawOffX + sign_ext11(xy & 0xFFFFU);
             int vy = sDrawOffY + sign_ext11(xy >> 16);
-            if (vy >= 196 || sHaveFbTex) {
+            if (vy >= 196 || (sFbTexFrame != 0 && (sFrameCounter - sFbTexFrame) <= 2U)) {
                 vram_mirror_rect(vx, vy, (int)rw, (int)rh, is_tex, is_raw, w0, sDrawTpage, clut, u0, v0);
             }
         }
