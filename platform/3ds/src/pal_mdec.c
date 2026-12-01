@@ -300,7 +300,11 @@ static inline s32 sign_extend_10(u16 v)
 static bool decode_rlc_block(const u16 **ptr_io, const u16 *end, const u8 qt[64], s8 spatial[64])
 {
     const u16 *p = *ptr_io;
+    while (p < end && *p == 0xFE00U) {
+        p++;
+    }
     if (p >= end) {
+        *ptr_io = p;
         memset(spatial, 0, 64);
         return false;
     }
@@ -541,6 +545,9 @@ static void mdec_worker_thread(void *arg)
         u32 produced_since_sig = 0;
 
         while (!__atomic_load_n(&sWorkerCancel, __ATOMIC_ACQUIRE)) {
+            while (ptr < end && *ptr == 0xFE00U) {
+                ptr++;
+            }
             if (ptr >= end) {
                 __atomic_store_n(&sStreamDone, 1, __ATOMIC_RELEASE);
                 __atomic_thread_fence(__ATOMIC_SEQ_CST);
@@ -684,6 +691,9 @@ static bool drain_words(u32 *dst, u32 total_words, u32 *io_offset, bool blocking
             }
         } else {
             if (!sFallbackMbValid) {
+                while (sRlcPtr < sRlcEnd && *sRlcPtr == 0xFE00U) {
+                    sRlcPtr++;
+                }
                 if (sRlcPtr >= sRlcEnd) {
                     __atomic_store_n(&sStreamDone, 1, __ATOMIC_RELEASE);
                     memset(dst + off, 0, (size_t)(total_words - off) * sizeof(u32));
@@ -878,6 +888,15 @@ u32 pal_mdec_read_status(void)
     return st;
 }
 
+int pal_mdec_has_output(void)
+{
+    bool worker_active = (__atomic_load_n(&sWorkerThread, __ATOMIC_ACQUIRE) != NULL);
+    bool out_empty = __atomic_load_n(&sStreamDone, __ATOMIC_ACQUIRE) &&
+                     (__atomic_load_n(&sRingHead, __ATOMIC_ACQUIRE) == __atomic_load_n(&sRingTail, __ATOMIC_RELAXED)) &&
+                     (worker_active || ((sRlcPtr >= sRlcEnd) && !sFallbackMbValid));
+    return out_empty ? 0 : 1;
+}
+
 void pal_mdec_dma_in(const u32 *src, u32 words)
 {
     if (!src || words == 0U) {
@@ -902,6 +921,15 @@ void pal_mdec_dma_in(const u32 *src, u32 words)
             sCmdActive = false;
             mdec_exec_command(sCmdHeader, sInBuf, sExpectedParams);
         }
+    }
+
+    if (sCmdActive && (sCmdHeader >> 29) == 1U && sInPos > 0U &&
+        (sExpectedParams - sInPos) < 32U) {
+        while (sInPos < sExpectedParams) {
+            sInBuf[sInPos++] = 0xFE00FE00U;
+        }
+        sCmdActive = false;
+        mdec_exec_command(sCmdHeader, sInBuf, sExpectedParams);
     }
 }
 

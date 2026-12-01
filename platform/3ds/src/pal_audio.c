@@ -17,7 +17,7 @@
 #define SPU_RAM_SIZE       (512 * 1024)
 #define SPU_ALLOC_BASE     0x1010
 
-#define XA_QUEUE_CAP       16
+#define XA_QUEUE_CAP       32
 #define XA_MAX_FRAMES_SEC  4032
 
 static inline int16_t clamp_s16(int32_t v)

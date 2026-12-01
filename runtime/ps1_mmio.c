@@ -18,6 +18,10 @@ __attribute__((weak)) void pal_gfx_end_frame(void) {}
 __attribute__((weak)) void pal_gfx_gp0(u32 word) { (void)word; }
 __attribute__((weak)) u32  pal_gfx_gp0_read(void) { return 0; }
 __attribute__((weak)) void pal_gfx_gp1(u32 word) { (void)word; }
+__attribute__((weak)) void pal_gfx_dma2_ram_to_gpu(const u32 *words, u32 count) {
+    for (u32 i = 0; i < count; i++) pal_gfx_gp0(words[i]);
+}
+__attribute__((weak)) int  pal_gfx_has_dirty_dispbuf(void) { return 0; }
 __attribute__((weak)) void pal_gfx_draw_ot(u32 ot_addr, const u8 *guest_ram) {
     (void)ot_addr;
     (void)guest_ram;
@@ -54,6 +58,7 @@ __attribute__((weak)) u32  pal_mdec_read_data(void) { return 0; }
 __attribute__((weak)) u32  pal_mdec_read_status(void) { return 0x8000FFFFu; }
 __attribute__((weak)) void pal_mdec_dma_in(const u32 *src, u32 words) { (void)src; (void)words; }
 __attribute__((weak)) void pal_mdec_dma_out(u32 *dst, u32 words) { (void)dst; (void)words; }
+__attribute__((weak)) int  pal_mdec_has_output(void) { return 0; }
 __attribute__((weak)) int  pal_memcard_is_present(int port) { (void)port; return 0; }
 __attribute__((weak)) int  pal_memcard_read_sector(int port, u32 sector, u8 *buf) { (void)port; (void)sector; (void)buf; return -1; }
 __attribute__((weak)) int  pal_memcard_write_sector(int port, u32 sector, const u8 *buf) { (void)port; (void)sector; (void)buf; return -1; }
@@ -136,32 +141,83 @@ void ps1_mmio_flush_pending_ot(Ps1Cpu *cpu) {
     pal_gfx_draw_ot(madr, cpu->ram);
 }
 
+static u32 s_ot_count = 0;
+static u8  s_cd_read_is_stream = 0;
+static int s_str_sector_halves = 0;
+int g_ps1_dma_irq_depth = 0;
+extern int g_ps1_cd_irq_depth;
+
 void ps1_mmio_init(Ps1Cpu *cpu) {
     (void)cpu;
     memset(&g_mmio, 0, sizeof(g_mmio));
     g_ps1_has_pending_ot = 0;
     s_pending_ot_madr = 0;
+    s_cd_read_is_stream = 0;
+    s_str_sector_halves = 0;
+    g_ps1_dma_irq_depth = 0;
     g_mmio.dpcr = 0x07654321u;
     g_mmio.sio_pad_cache = 0xFFFFu;
     g_mmio.cd_disc_num = 1;
 }
 
+static void dicr_recompute_master(int fire_istat) {
+    u32 prev_b31 = g_mmio.dicr & 0x80000000u;
+    int force_irq = (g_mmio.dicr & 0x00008000u) != 0u;
+    int chan_irq  = ((g_mmio.dicr & 0x00800000u) != 0u) &&
+                    ((((g_mmio.dicr >> 24) & (g_mmio.dicr >> 16) & 0x7Fu) != 0u));
+    if (force_irq || chan_irq) {
+        g_mmio.dicr |= 0x80000000u;
+        if (fire_istat || !prev_b31) {
+            g_mmio.i_stat |= (1u << 3); /* IRQ3: DMA */
+        }
+    } else {
+        g_mmio.dicr &= ~0x80000000u;
+    }
+}
+
 static void dma_complete_irq(int ch) {
     if (g_mmio.dicr & (1u << (16 + ch))) {
         g_mmio.dicr |= (1u << (24 + ch));
-    }
-    if (g_mmio.dicr & (1u << 23)) {
-        u32 flags = (g_mmio.dicr >> 24) & 0x7Fu;
-        u32 masks = (g_mmio.dicr >> 16) & 0x7Fu;
-        if (flags & masks) {
-            g_mmio.dicr |= 0x80000000u;
-            g_mmio.i_stat |= (1u << 3); /* IRQ3: DMA */
+        if (g_mmio.dicr & (1u << 23)) {
+            dicr_recompute_master(1);
         }
     }
 }
 
-static u32 s_ot_count = 0;
-static u8  s_cd_read_is_stream = 0;
+void ps1_dma_irq_dispatch(Ps1Cpu *cpu) {
+    extern u32 ps1_bios_get_crit(void);
+    extern void ps1_bios_set_crit(u32 v);
+    extern void ps1_bios_dispatch_irq_tcb(Ps1Cpu *cpu);
+    if (!cpu || !cpu->ram) return;
+    if (g_ps1_dma_irq_depth > 0 || g_ps1_cd_irq_depth > 0) return;
+    if (ps1_bios_get_crit() > 0u || ((cpu->cop0[12] & 0x0401u) != 0x0401u)) return;
+
+    int guard = 0;
+    while ((g_mmio.i_stat & (1u << 3)) && (g_mmio.i_mask & (1u << 3)) && guard++ < 8) {
+        g_mmio.i_stat &= ~(1u << 3);
+        u32 dma_cb = ps1_r32(cpu, 0x800AA09Cu + 12u);
+        if (dma_cb >= 0x80010000u && dma_cb < 0x80200000u) {
+            u32 saved_r[32];
+            memcpy(saved_r, cpu->r, sizeof(saved_r));
+            u32 saved_hi = cpu->hi, saved_lo = cpu->lo;
+            u32 saved_crit = ps1_bios_get_crit();
+            u32 saved_sr = cpu->cop0[12];
+            g_ps1_dma_irq_depth++;
+            ps1_call_indirect(cpu, dma_cb);
+            g_ps1_dma_irq_depth--;
+            ps1_bios_set_crit(saved_crit);
+            cpu->cop0[12] = saved_sr;
+            memcpy(cpu->r, saved_r, sizeof(cpu->r));
+            cpu->hi = saved_hi;
+            cpu->lo = saved_lo;
+            ps1_bios_dispatch_irq_tcb(cpu);
+        }
+        if (g_ps1_dma_irq_depth > 0 || g_ps1_cd_irq_depth > 0 ||
+            ps1_bios_get_crit() > 0u || ((cpu->cop0[12] & 0x0401u) != 0x0401u)) {
+            break;
+        }
+    }
+}
 
 static void dma_run_channel(Ps1Cpu *cpu, int ch) {
     Ps1DmaChan *d = &g_mmio.dma[ch];
@@ -222,13 +278,20 @@ static void dma_run_channel(Ps1Cpu *cpu, int ch) {
             if (words > (PS1_RAM_SIZE >> 2)) {
                 words = PS1_RAM_SIZE >> 2;
             }
+            if (g_ps1_has_pending_ot) {
+                ps1_mmio_flush_pending_ot(cpu);
+            }
             if (chcr & 1u) {
                 /* RAM -> GPU */
-                for (u32 i = 0; i < words; i++) {
-                    u32 addr = (madr + i * 4u) & PS1_RAM_MASK;
-                    u32 w;
-                    memcpy(&w, cpu->ram + addr, 4);
-                    pal_gfx_gp0(w);
+                if (madr + words * 4u <= PS1_RAM_SIZE) {
+                    pal_gfx_dma2_ram_to_gpu((const u32 *)(cpu->ram + madr), words);
+                } else {
+                    for (u32 i = 0; i < words; i++) {
+                        u32 addr = (madr + i * 4u) & PS1_RAM_MASK;
+                        u32 w;
+                        memcpy(&w, cpu->ram + addr, 4);
+                        pal_gfx_gp0(w);
+                    }
                 }
             } else {
                 /* GPU -> RAM */
@@ -285,6 +348,11 @@ static void dma_run_channel(Ps1Cpu *cpu, int ch) {
     /* Clear start/busy (bit 24) and manual trigger (bit 28) */
     d->chcr &= ~(0x11000000u);
     dma_complete_irq(ch);
+    if (ch == 0 && (g_mmio.dma[1].chcr & 0x01000000u) && pal_mdec_has_output()) {
+        dma_run_channel(cpu, 1);
+        return;
+    }
+    ps1_dma_irq_dispatch(cpu);
 }
 
 static void sio0_tx(u8 data) {
@@ -374,6 +442,7 @@ static void cd_fire_irq(Ps1Cpu *cpu, u8 irq_type) {
                 cpu->lo = saved_lo;
                 if (g_ps1_cd_irq_depth == 0) {
                     extern void ps1_bios_dispatch_irq_tcb(Ps1Cpu *cpu);
+                    ps1_dma_irq_dispatch(cpu);
                     ps1_bios_dispatch_irq_tcb(cpu);
                 }
             } else {
@@ -745,25 +814,44 @@ void ps1_cd_tick(Ps1Cpu *cpu) {
         ps1_w8(cpu, 0x800A4144u, 2u); /* CdlComplete fail-safe */
     }
 
-    int target_data = (g_mmio.cd_mode & 0x80u) ? 2 : 1;
-    int data_sent = 0;
-    int xa_sent = 0;
-    int max_iters = (g_mmio.cd_mode & 0x40u) ? 6 : 2;
-    for (int i = 0; i < max_iters; i++) {
-        if (!g_mmio.cd_reading || (g_mmio.cd_irq_flag & 0x1Fu) != 0u ||
-            (g_mmio.i_mask & (1u << 2)) == 0u || (g_mmio.cd_irq_enable & 0x1Fu) == 0u) {
-            break;
-        }
-        int rc = cd_read_next_sector(cpu);
-        if (rc == 0) {
-            data_sent++;
-            if (data_sent >= target_data) {
+    if (s_cd_read_is_stream && !(g_mmio.cd_mode & 0x08u)) {
+        /* Unfiltered 2x CD-ROM STR FMV stream (CdRead2(0x1C0)):
+         * 150 sectors/sec at 60 Hz = 2.5 sectors/VBlank (5 halves per tick),
+         * never stopping early just because an XA audio sector was fed. */
+        s_str_sector_halves += (g_mmio.cd_mode & 0x80u) ? 5 : 3;
+        if (s_str_sector_halves > 8) s_str_sector_halves = 8;
+        while (s_str_sector_halves >= 2) {
+            if (!g_mmio.cd_reading || (g_mmio.cd_irq_flag & 0x1Fu) != 0u ||
+                (g_mmio.i_mask & (1u << 2)) == 0u || (g_mmio.cd_irq_enable & 0x1Fu) == 0u) {
                 break;
             }
-        } else if (rc == 1) {
-            xa_sent++;
-            if (pal_audio_xa_need_sectors() <= 0 || xa_sent >= 2) {
+            int rc = cd_read_next_sector(cpu);
+            if (rc < 0) {
                 break;
+            }
+            s_str_sector_halves -= 2;
+        }
+    } else {
+        int target_data = (g_mmio.cd_mode & 0x80u) ? 2 : 1;
+        int data_sent = 0;
+        int xa_sent = 0;
+        int max_iters = (g_mmio.cd_mode & 0x40u) ? 6 : 2;
+        for (int i = 0; i < max_iters; i++) {
+            if (!g_mmio.cd_reading || (g_mmio.cd_irq_flag & 0x1Fu) != 0u ||
+                (g_mmio.i_mask & (1u << 2)) == 0u || (g_mmio.cd_irq_enable & 0x1Fu) == 0u) {
+                break;
+            }
+            int rc = cd_read_next_sector(cpu);
+            if (rc == 0) {
+                data_sent++;
+                if (data_sent >= target_data) {
+                    break;
+                }
+            } else if (rc == 1) {
+                xa_sent++;
+                if (pal_audio_xa_need_sectors() <= 0 || xa_sent >= 2) {
+                    break;
+                }
             }
         }
     }
@@ -799,6 +887,7 @@ static void cd_exec_cmd(Ps1Cpu *cpu, u8 cmd) {
 
     switch (cmd) {
     case 0x02u: /* CdlSetloc */
+        s_str_sector_halves = 0;
         if (g_mmio.cd_xa_active) {
             pal_audio_xa_stop();
             g_mmio.cd_xa_active = 0;
@@ -814,6 +903,7 @@ static void cd_exec_cmd(Ps1Cpu *cpu, u8 cmd) {
     case 0x06u: /* CdlReadN */
     case 0x1Bu: /* CdlReadS */
         s_cd_read_is_stream = (cmd == 0x1Bu) ? 1u : 0u;
+        s_str_sector_halves = 0;
         g_mmio.cd_reading = 1;
         g_mmio.cd_resp[0] = 0x22u;
         g_mmio.cd_param_len = 0;
@@ -822,6 +912,7 @@ static void cd_exec_cmd(Ps1Cpu *cpu, u8 cmd) {
     case 0x08u: /* CdlStop */
     case 0x09u: /* CdlPause */
         g_mmio.cd_reading = 0;
+        s_str_sector_halves = 0;
         if (g_mmio.cd_xa_active) {
             pal_audio_xa_stop();
             g_mmio.cd_xa_active = 0;
@@ -919,8 +1010,12 @@ u32 ps1_mmio_read(Ps1Cpu *cpu, u32 phys_addr, int size) {
 
     /* DMA: 0x1F801080 .. 0x1F8010FF */
     if (phys_addr >= 0x1F801080u && phys_addr < 0x1F801100u) {
-        if (phys_addr == 0x1F8010F0u) return g_mmio.dpcr;
-        if (phys_addr == 0x1F8010F4u) return g_mmio.dicr;
+        if (phys_addr >= 0x1F8010F0u && phys_addr < 0x1F8010F4u) {
+            return g_mmio.dpcr >> ((phys_addr & 3u) * 8u);
+        }
+        if (phys_addr >= 0x1F8010F4u && phys_addr < 0x1F8010F8u) {
+            return g_mmio.dicr >> ((phys_addr & 3u) * 8u);
+        }
         u32 ch = (phys_addr - 0x1F801080u) >> 4;
         if (ch < 7u) {
             u32 reg = phys_addr & 0xCu;
@@ -1071,21 +1166,29 @@ void ps1_mmio_write(Ps1Cpu *cpu, u32 phys_addr, u32 val, int size) {
             (g_mmio.cd_irq_enable & 0x1Fu)) {
             cd_fire_irq(cpu, g_mmio.cd_irq_flag);
         }
+        if ((g_mmio.i_mask & (1u << 3)) && (g_mmio.i_stat & (1u << 3))) {
+            ps1_dma_irq_dispatch(cpu);
+        }
         return;
     }
 
     /* DMA */
     if (phys_addr >= 0x1F801080u && phys_addr < 0x1F801100u) {
-        if (phys_addr == 0x1F8010F0u) {
-            g_mmio.dpcr = val;
+        if (phys_addr >= 0x1F8010F0u && phys_addr < 0x1F8010F4u) {
+            u32 shift = (phys_addr & 3u) * 8u;
+            u32 wmask = (size == 1) ? (0xFFu << shift) : ((size == 2) ? (0xFFFFu << shift) : 0xFFFFFFFFu);
+            g_mmio.dpcr = (g_mmio.dpcr & ~wmask) | ((val << shift) & wmask);
             return;
         }
-        if (phys_addr == 0x1F8010F4u) {
-            u32 ack = (val >> 24) & 0x7Fu;
-            g_mmio.dicr = (g_mmio.dicr & 0x80FFFFFFu & ~(ack << 24)) | (val & 0x00FFFFFFu);
-            if (!((g_mmio.dicr >> 24) & (g_mmio.dicr >> 16) & 0x7Fu)) {
-                g_mmio.dicr &= ~0x80000000u;
-            }
+        if (phys_addr >= 0x1F8010F4u && phys_addr < 0x1F8010F8u) {
+            u32 shift = (phys_addr & 3u) * 8u;
+            u32 wmask = (size == 1) ? (0xFFu << shift) : ((size == 2) ? (0xFFFFu << shift) : 0xFFFFFFFFu);
+            u32 sval  = (val << shift) & wmask;
+            u32 rw_mask = wmask & 0x00FFFFFFu;
+            u32 ack_mask = sval & 0x7F000000u;
+            g_mmio.dicr = ((g_mmio.dicr & ~rw_mask) | (sval & rw_mask)) & ~ack_mask;
+            dicr_recompute_master(0);
+            ps1_dma_irq_dispatch(cpu);
             return;
         }
         u32 ch = (phys_addr - 0x1F801080u) >> 4;
@@ -1101,7 +1204,11 @@ void ps1_mmio_write(Ps1Cpu *cpu, u32 phys_addr, u32 val, int size) {
                 int start = (val & 0x01000000u) != 0;
                 int trig  = (sync != 0) || ((val & 0x10000000u) != 0);
                 if (start && trig) {
-                    dma_run_channel(cpu, (int)ch);
+                    if (ch == 1u && !(val & 1u) && sync == 1u && !pal_mdec_has_output()) {
+                        /* DecDCTout armed before DecDCTin; leave bit 24 set until MDEC has output */
+                    } else {
+                        dma_run_channel(cpu, (int)ch);
+                    }
                 }
             }
         }
@@ -1162,6 +1269,9 @@ void ps1_mmio_write(Ps1Cpu *cpu, u32 phys_addr, u32 val, int size) {
     if (phys_addr == 0x1F801810u) {
         static int s_gp0_logs = 0;
         if (s_gp0_logs < 10) { s_gp0_logs++; pal_3ds_log("[GP0] 0x%08X\n", val); }
+        if (g_ps1_has_pending_ot) {
+            ps1_mmio_flush_pending_ot(cpu);
+        }
         pal_gfx_gp0(val);
         return;
     }
@@ -1178,6 +1288,9 @@ void ps1_mmio_write(Ps1Cpu *cpu, u32 phys_addr, u32 val, int size) {
     /* MDEC: 0x1F801820 .. 0x1F801827 */
     if (phys_addr == 0x1F801820u) {
         pal_mdec_write_cmd(val);
+        if ((g_mmio.dma[1].chcr & 0x01000000u) && pal_mdec_has_output()) {
+            dma_run_channel(cpu, 1);
+        }
         return;
     }
     if (phys_addr == 0x1F801824u) {

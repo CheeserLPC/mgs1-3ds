@@ -343,7 +343,7 @@ static inline int ps1_irq_disabled(const Ps1Cpu *cpu) {
 
 void ps1_pump_audio(Ps1Cpu *cpu) {
     extern int g_ps1_cd_irq_depth;
-    if (!cpu || !cpu->ram || g_bios.in_vbl || g_bios.in_audio || g_ps1_cd_irq_depth > 0 || ps1_irq_disabled(cpu)) return;
+    if (!cpu || !cpu->ram || g_bios.in_vbl || g_bios.in_audio || g_ps1_cd_irq_depth > 0 || g_ps1_dma_irq_depth > 0 || ps1_irq_disabled(cpu)) return;
     u32 tcb1 = ps1_r32(cpu, 0x800C0C30u + 32u + 24u);
     u32 idx1 = tcb1 & 0xFFu;
     if ((tcb1 & 0xFF000000u) == 0xFF000000u && idx1 > 0u && idx1 < MAX_BIOS_THREADS &&
@@ -354,7 +354,7 @@ void ps1_pump_audio(Ps1Cpu *cpu) {
     extern int pal_audio_spu_irq_masked(void);
     extern void ps1_bios_dispatch_irq_tcb(Ps1Cpu *cpu);
     for (int _pass = 0; _pass < 16; _pass++) {
-        if (g_bios.in_vbl || g_bios.in_audio || g_ps1_cd_irq_depth > 0 || ps1_irq_disabled(cpu)) break;
+        if (g_bios.in_vbl || g_bios.in_audio || g_ps1_cd_irq_depth > 0 || g_ps1_dma_irq_depth > 0 || ps1_irq_disabled(cpu)) break;
         g_bios.in_audio = 1;
         u32 saved_r[32];
         memcpy(saved_r, cpu->r, sizeof(saved_r));
@@ -399,7 +399,7 @@ static u32 s_vbl_blocked = 0;
 void ps1_pump_vblank(Ps1Cpu *cpu) {
     extern int g_ps1_cd_irq_depth;
     if (!cpu || !cpu->ram) return;
-    if (g_bios.in_vbl || g_bios.in_audio || g_ps1_cd_irq_depth > 0 || ps1_irq_disabled(cpu)) {
+    if (g_bios.in_vbl || g_bios.in_audio || g_ps1_cd_irq_depth > 0 || g_ps1_dma_irq_depth > 0 || ps1_irq_disabled(cpu)) {
         if (!g_bios.in_vbl && ++s_vbl_blocked == 180u) {
             pal_3ds_log("[VBL BLOCKED] in_vbl=%u in_audio=%u crit=%u sr=0x%04X cur=%d ra=0x%08X pc=0x%08X\n",
                         g_bios.in_vbl, g_bios.in_audio, g_bios.crit_depth, cpu->cop0[12] & 0xFFFFu,
@@ -420,6 +420,7 @@ void ps1_pump_vblank(Ps1Cpu *cpu) {
     u32 prev_tcb = ps1_r32(cpu, 0x80000800u);
     update_pad_buffers(cpu);
     ps1_cd_tick(cpu);
+    ps1_dma_irq_dispatch(cpu);
     ps1_w32(cpu, 0x1F801070u, ps1_r32(cpu, 0x1F801070u) | 1u); /* I_STAT |= VBlank */
 
     u32 vbl_cb = ps1_r32(cpu, 0x800AA09Cu);
@@ -461,7 +462,7 @@ void ps1_pump_vblank(Ps1Cpu *cpu) {
     if (g_ps1_has_pending_ot) {
         ps1_mmio_flush_pending_ot(cpu);
     }
-    if (ps1_mmio_consume_gfx_dirty()) {
+    if (ps1_mmio_consume_gfx_dirty() || pal_gfx_has_dirty_dispbuf()) {
         pal_gfx_end_frame();
         pal_gfx_begin_frame();
     }
@@ -1501,6 +1502,7 @@ void ps1_syscall(Ps1Cpu *cpu, u32 code) {
         g_bios.crit_depth = 0u;
         cpu->cop0[12] |= 0x0401u;
         cpu->r[2] = 1u;
+        ps1_dma_irq_dispatch(cpu);
         ps1_bios_dispatch_irq_tcb(cpu);
         break;
     case 3: /* ChangeThreadSubFunction */
@@ -1521,7 +1523,7 @@ void ps1_bios_set_crit(u32 v) {
 void ps1_bios_dispatch_irq_tcb(Ps1Cpu *cpu) {
     extern int g_ps1_cd_irq_depth;
     if (!cpu || !cpu->ram) return;
-    if (g_bios.in_vbl || g_bios.in_audio || g_ps1_cd_irq_depth > 0 || ps1_irq_disabled(cpu)) return;
+    if (g_bios.in_vbl || g_bios.in_audio || g_ps1_cd_irq_depth > 0 || g_ps1_dma_irq_depth > 0 || ps1_irq_disabled(cpu)) return;
     u32 next_tcb = ps1_r32(cpu, 0x80000800u);
     if (next_tcb < 0x80001000u) return;
     u32 next_idx = (next_tcb - 0x80001000u) / 0xC0u;

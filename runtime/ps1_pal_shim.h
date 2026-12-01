@@ -33,6 +33,9 @@ void pal_gfx_move_image(u16 sx, u16 sy, u16 dx, u16 dy, u16 w, u16 h);
 void pal_gfx_draw_ot(u32 ot_addr, const u8 *guest_ram);
 void pal_gfx_gp0(u32 word);
 void pal_gfx_gp1(u32 word);
+void pal_gfx_dma2_ram_to_gpu(const u32 *words, u32 count);
+int  pal_gfx_has_dirty_dispbuf(void);
+int  pal_mdec_has_output(void);
 
 u16  pal_pad_read(int port);
 int  pal_pad_get_active_port(void);
