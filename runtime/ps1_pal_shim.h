@@ -39,7 +39,6 @@ int  pal_mdec_has_output(void);
 
 u16  pal_pad_read(int port);
 int  pal_pad_get_active_port(void);
-void pal_bottom_draw_disc_button(int disc_num);
 void pal_vsync_wait(void);
 
 #ifdef __cplusplus

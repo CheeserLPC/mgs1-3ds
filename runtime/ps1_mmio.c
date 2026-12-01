@@ -37,7 +37,6 @@ __attribute__((weak)) u16 pal_pad_read(int port) {
     return 0xFFFFu; /* PS1 active-low: all buttons released */
 }
 __attribute__((weak)) int pal_pad_get_active_port(void) { return 0; }
-__attribute__((weak)) void pal_bottom_draw_disc_button(int disc_num) { (void)disc_num; }
 __attribute__((weak)) void pal_vsync_wait(void) {}
 __attribute__((weak)) void pal_audio_init(void) {}
 __attribute__((weak)) void pal_audio_pump(void) {}
@@ -676,25 +675,6 @@ static int cd_disc_file_exists(int disc_num) {
     return 0;
 }
 
-void ps1_cd_trigger_lid_swap(int disc_num) {
-    if (disc_num < 1 || disc_num > 3) return;
-    ps1_cd_set_disc(disc_num);
-    s_cd_nop_after_stop = 0;
-    s_cd_shell_open_polls = 4; /* CdControlB retries 4 times on CdlStatShellOpen */
-    pal_bottom_draw_disc_button(disc_num);
-}
-
-void ps1_cd_cycle_disc(void) {
-    int cur = ps1_cd_get_disc();
-    for (int step = 1; step <= 3; step++) {
-        int cand = ((cur - 1 + step) % 3) + 1;
-        if (cand != cur && cd_disc_file_exists(cand)) {
-            ps1_cd_trigger_lid_swap(cand);
-            return;
-        }
-    }
-}
-
 static int cd_read_next_sector(Ps1Cpu *cpu) {
     u32 cur_lba = g_mmio.cd_lba;
 #ifdef __3DS__
@@ -947,7 +927,6 @@ static void cd_exec_cmd(Ps1Cpu *cpu, u8 cmd) {
                 int target = (g_mmio.cd_disc_num == 1) ? 2 : 1;
                 if (cd_disc_file_exists(target)) {
                     ps1_cd_set_disc(target);
-                    pal_bottom_draw_disc_button(target);
                     g_mmio.cd_resp[0] = 0x10u; /* CdlStatShellOpen (attempt 1 of 4) */
                     s_cd_shell_open_polls = 3; /* remaining 3 retries inside CdControlB */
                 }

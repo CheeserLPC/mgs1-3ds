@@ -41,20 +41,16 @@ static void pad_poll_ui_toggles(u32 held)
         sPrevLR = cur_lr;
     }
 
-    /* Bottom-right touch buttons: P1/P2 port (x >= 264) & Disc 1/2/3 swap (x in 200..263) */
+    /* Bottom-right touch button (x >= 256, y >= 184) toggles P1 / P2 port */
     {
         static bool sPrevTouch = false;
         bool cur_touch = (held & KEY_TOUCH) != 0;
         if (cur_touch && !sPrevTouch) {
             touchPosition touch;
             hidTouchRead(&touch);
-            if (touch.py >= 192) {
-                if (touch.px >= 264) {
-                    sActivePort ^= 1;
-                    pal_bottom_draw_port_button(sActivePort);
-                } else if (touch.px >= 200) {
-                    ps1_cd_cycle_disc();
-                }
+            if (touch.px >= 256 && touch.py >= 184) {
+                sActivePort ^= 1;
+                pal_bottom_draw_port_button(sActivePort);
             }
         }
         sPrevTouch = cur_touch;

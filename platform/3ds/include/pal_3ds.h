@@ -37,7 +37,6 @@ u16  pal_pad_read(int port);
 void pal_pad_read_analog(int port, u8 *lx, u8 *ly, u8 *rx, u8 *ry);
 int  pal_pad_get_active_port(void);
 void pal_bottom_draw_port_button(int port);
-void pal_bottom_draw_disc_button(int disc_num);
 void pal_vsync_wait(void);
 void pal_apt_check(void);
 
@@ -75,8 +74,6 @@ int  pal_memcard_flush(int port);
 void ps1_cd_set_boot_disc(int disc_num);
 void ps1_cd_set_disc(int disc_num);
 int  ps1_cd_get_disc(void);
-void ps1_cd_trigger_lid_swap(int disc_num);
-void ps1_cd_cycle_disc(void);
 
 #ifdef __cplusplus
 }

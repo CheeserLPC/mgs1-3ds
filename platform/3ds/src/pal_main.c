@@ -43,26 +43,6 @@ void pal_bottom_draw_port_button(int port)
     sBottomConsole.cursorY = saved_y;
 }
 
-void pal_bottom_draw_disc_button(int disc_num)
-{
-    if (!sBottomConsole.consoleInitialised) {
-        consoleInit(GFX_BOTTOM, &sBottomConsole);
-    }
-    if (disc_num < 1 || disc_num > 3) disc_num = 1;
-    int saved_x = sBottomConsole.cursorX;
-    int saved_y = sBottomConsole.cursorY;
-    const char *bg = (disc_num == 1) ? "\x1b[46;30;1m"
-                   : ((disc_num == 2) ? "\x1b[45;37;1m" : "\x1b[42;30;1m");
-    printf("\x1b[25;26H%s       " CONSOLE_RESET, bg);
-    printf("\x1b[26;26H%s       " CONSOLE_RESET, bg);
-    printf("\x1b[27;26H%s  D%d   " CONSOLE_RESET, bg, disc_num);
-    printf("\x1b[28;26H%s       " CONSOLE_RESET, bg);
-    printf("\x1b[29;26H%s       " CONSOLE_RESET, bg);
-    fflush(stdout);
-    sBottomConsole.cursorX = saved_x;
-    sBottomConsole.cursorY = saved_y;
-}
-
 void pal_fps_toggle(void)
 {
     sShowFps = !sShowFps;
@@ -74,7 +54,6 @@ void pal_fps_toggle(void)
         consoleClear();
     }
     pal_bottom_draw_port_button(pal_pad_get_active_port());
-    pal_bottom_draw_disc_button(ps1_cd_get_disc());
 }
 
 void pal_fps_update(void)
@@ -282,7 +261,6 @@ int __wrap_main(int argc, char **argv)
     printf("CPU speedup enabled (804 MHz)\n");
     printf("Booting Disc %d...\n", boot_disc);
     pal_bottom_draw_port_button(pal_pad_get_active_port());
-    pal_bottom_draw_disc_button(boot_disc);
     gfxFlushBuffers();
     gfxSwapBuffers();
     gspWaitForVBlank();
