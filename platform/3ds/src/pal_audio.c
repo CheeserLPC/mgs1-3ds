@@ -158,10 +158,21 @@ static bool sReverbOn = false;
 static int32_t sReverbDepthL = 0;
 static int32_t sReverbDepthR = 0;
 
-#define REVERB_BUF_LEN 4096
-static int32_t sReverbBufL[REVERB_BUF_LEN];
-static int32_t sReverbBufR[REVERB_BUF_LEN];
-static int sReverbPos = 0;
+/* PS1 SPU hardware reverb: runs at 22050 Hz on a work area inside SPU RAM.
+ * Configuration comes from the game's reverb registers (0x1F801DC0..0x1F801DFE)
+ * and the work-area base (0x1F801DA2). */
+#define SPU_REG(a)      ((int32_t)(int16_t)sSpuRegs[((a) - 0x1F801C00u) >> 1])
+#define SPU_REGU(a)     ((uint32_t)sSpuRegs[((a) - 0x1F801C00u) >> 1])
+static uint32_t sReverbCur = 0;      /* byte offset into work area */
+static bool     sReverbTick = false; /* toggles each 44.1 kHz sample */
+static int32_t  sReverbOutL = 0;
+static int32_t  sReverbOutR = 0;
+static int32_t  sReverbPrevOutL = 0;
+static int32_t  sReverbPrevOutR = 0;
+static int32_t  sReverbInPrevL = 0;
+static int32_t  sReverbInPrevR = 0;
+static int32_t  sReverbInLpL = 0;
+static int32_t  sReverbInLpR = 0;
 
 /* =========================================================================
  * CD-XA Streaming Decoder & Queue
@@ -495,8 +506,8 @@ static void voice_set_adsr_from_regs(SpuVoice *v, uint16_t adsr1, uint16_t adsr2
     v->rr = (uint8_t)(adsr2 & 0x1F);
     v->r_exp = ((adsr2 >> 5) & 1) != 0;
     v->sr = (uint8_t)((adsr2 >> 6) & 0x7F);
-    v->s_dec = ((adsr2 >> 13) & 1) != 0;
-    v->s_exp = ((adsr2 >> 14) & 1) != 0;
+    v->s_dec = ((adsr2 >> 14) & 1) != 0;
+    v->s_exp = ((adsr2 >> 15) & 1) != 0;
 }
 
 static void voice_step_adsr(SpuVoice *v)
@@ -648,9 +659,107 @@ static void xa_mix_sample(int16_t *out_l, int16_t *out_r)
     }
 }
 
+static inline int32_t rv_read(uint32_t base, uint32_t size, int32_t off)
+{
+    int32_t rel = (int32_t)((sReverbCur + (uint32_t)off) % size);
+    if (rel < 0) rel += (int32_t)size;
+    uint32_t a = base + (uint32_t)rel;
+    return (int16_t)(sSpuRam[a] | (sSpuRam[a + 1] << 8));
+}
+
+static inline void rv_write(uint32_t base, uint32_t size, int32_t off, int32_t v)
+{
+    int32_t rel = (int32_t)((sReverbCur + (uint32_t)off) % size);
+    if (rel < 0) rel += (int32_t)size;
+    uint32_t a = base + (uint32_t)rel;
+    int16_t s = clamp_s16(v);
+    sSpuRam[a] = (uint8_t)(s & 0xFF);
+    sSpuRam[a + 1] = (uint8_t)((s >> 8) & 0xFF);
+}
+
+#define RV_OFF(reg) ((int32_t)(SPU_REGU(reg) * 8u))
+
+/* One 22050 Hz reverb step. in_l/in_r are the summed reverb-enabled voices. */
+static void reverb_step(int32_t in_l, int32_t in_r)
+{
+    uint32_t base = (SPU_REGU(0x1F801DA2u) * 8u) & (SPU_RAM_SIZE - 1u);
+    if (base < 0x1000u) base = 0x1000u;
+    uint32_t size = SPU_RAM_SIZE - base;
+    if (size < 64u) return;
+    size &= ~1u;
+    if (sReverbCur >= size) sReverbCur = 0;
+
+    int32_t vIIR   = SPU_REG(0x1F801DC4u);
+    int32_t vWALL  = SPU_REG(0x1F801DCEu);
+    int32_t vAPF1  = SPU_REG(0x1F801DD0u);
+    int32_t vAPF2  = SPU_REG(0x1F801DD2u);
+    int32_t vC1    = SPU_REG(0x1F801DC6u);
+    int32_t vC2    = SPU_REG(0x1F801DC8u);
+    int32_t vC3    = SPU_REG(0x1F801DCAu);
+    int32_t vC4    = SPU_REG(0x1F801DCCu);
+    int32_t vLIN   = SPU_REG(0x1F801DFCu);
+    int32_t vRIN   = SPU_REG(0x1F801DFEu);
+    int32_t dAPF1  = RV_OFF(0x1F801DC0u);
+    int32_t dAPF2  = RV_OFF(0x1F801DC2u);
+
+    int32_t lin = (in_l * vLIN) >> 15;
+    int32_t rin = (in_r * vRIN) >> 15;
+
+    /* Same-side reflections */
+    int32_t mLSAME = RV_OFF(0x1F801DD4u), mRSAME = RV_OFF(0x1F801DD6u);
+    int32_t dLSAME = RV_OFF(0x1F801DE0u), dRSAME = RV_OFF(0x1F801DE2u);
+    int32_t t;
+    t = (lin + ((rv_read(base, size, dLSAME) * vWALL) >> 15) - rv_read(base, size, mLSAME - 2));
+    rv_write(base, size, mLSAME, ((t * vIIR) >> 15) + rv_read(base, size, mLSAME - 2));
+    t = (rin + ((rv_read(base, size, dRSAME) * vWALL) >> 15) - rv_read(base, size, mRSAME - 2));
+    rv_write(base, size, mRSAME, ((t * vIIR) >> 15) + rv_read(base, size, mRSAME - 2));
+
+    /* Different-side reflections */
+    int32_t mLDIFF = RV_OFF(0x1F801DE4u), mRDIFF = RV_OFF(0x1F801DE6u);
+    int32_t dLDIFF = RV_OFF(0x1F801DF0u), dRDIFF = RV_OFF(0x1F801DF2u);
+    t = (lin + ((rv_read(base, size, dRDIFF) * vWALL) >> 15) - rv_read(base, size, mLDIFF - 2));
+    rv_write(base, size, mLDIFF, ((t * vIIR) >> 15) + rv_read(base, size, mLDIFF - 2));
+    t = (rin + ((rv_read(base, size, dLDIFF) * vWALL) >> 15) - rv_read(base, size, mRDIFF - 2));
+    rv_write(base, size, mRDIFF, ((t * vIIR) >> 15) + rv_read(base, size, mRDIFF - 2));
+
+    /* Early echo (comb filter) */
+    int32_t lout = ((vC1 * rv_read(base, size, RV_OFF(0x1F801DD8u))) >> 15) +
+                   ((vC2 * rv_read(base, size, RV_OFF(0x1F801DDCu))) >> 15) +
+                   ((vC3 * rv_read(base, size, RV_OFF(0x1F801DE8u))) >> 15) +
+                   ((vC4 * rv_read(base, size, RV_OFF(0x1F801DECu))) >> 15);
+    int32_t rout = ((vC1 * rv_read(base, size, RV_OFF(0x1F801DDAu))) >> 15) +
+                   ((vC2 * rv_read(base, size, RV_OFF(0x1F801DDEu))) >> 15) +
+                   ((vC3 * rv_read(base, size, RV_OFF(0x1F801DEAu))) >> 15) +
+                   ((vC4 * rv_read(base, size, RV_OFF(0x1F801DEEu))) >> 15);
+
+    /* Late reverb: all-pass filter 1 */
+    int32_t mLAPF1 = RV_OFF(0x1F801DF4u), mRAPF1 = RV_OFF(0x1F801DF6u);
+    lout = clamp_s16(lout - ((vAPF1 * rv_read(base, size, mLAPF1 - dAPF1)) >> 15));
+    rout = clamp_s16(rout - ((vAPF1 * rv_read(base, size, mRAPF1 - dAPF1)) >> 15));
+    rv_write(base, size, mLAPF1, lout);
+    rv_write(base, size, mRAPF1, rout);
+    lout = clamp_s16(((lout * vAPF1) >> 15) + rv_read(base, size, mLAPF1 - dAPF1));
+    rout = clamp_s16(((rout * vAPF1) >> 15) + rv_read(base, size, mRAPF1 - dAPF1));
+
+    /* Late reverb: all-pass filter 2 */
+    int32_t mLAPF2 = RV_OFF(0x1F801DF8u), mRAPF2 = RV_OFF(0x1F801DFAu);
+    lout = clamp_s16(lout - ((vAPF2 * rv_read(base, size, mLAPF2 - dAPF2)) >> 15));
+    rout = clamp_s16(rout - ((vAPF2 * rv_read(base, size, mRAPF2 - dAPF2)) >> 15));
+    rv_write(base, size, mLAPF2, lout);
+    rv_write(base, size, mRAPF2, rout);
+    lout = clamp_s16(((lout * vAPF2) >> 15) + rv_read(base, size, mLAPF2 - dAPF2));
+    rout = clamp_s16(((rout * vAPF2) >> 15) + rv_read(base, size, mRAPF2 - dAPF2));
+
+    sReverbOutL = lout;
+    sReverbOutR = rout;
+
+    sReverbCur += 2u;
+    if (sReverbCur >= size) sReverbCur = 0;
+}
+
 static void mix_audio_frames(int16_t *out, int nframes)
 {
-    bool do_reverb = sReverbOn && (sReverbDepthL != 0 || sReverbDepthR != 0);
+    bool do_reverb = sReverbOn;
     int pos = 0;
     while (pos < nframes) {
         int chunk = nframes - pos;
@@ -710,16 +819,27 @@ static void mix_audio_frames(int16_t *out, int nframes)
             int32_t acc_r = buf_r[f];
 
             if (do_reverb) {
-                int tap1 = (sReverbPos - 1323) & (REVERB_BUF_LEN - 1);
-                int tap2 = (sReverbPos - 2941) & (REVERB_BUF_LEN - 1);
-                int32_t wet_l = (sReverbBufL[tap1] + sReverbBufR[tap2]) >> 1;
-                int32_t wet_r = (sReverbBufR[tap1] + sReverbBufL[tap2]) >> 1;
-                sReverbBufL[sReverbPos] = clamp_s16(rev_l[f] + (wet_l >> 4));
-                sReverbBufR[sReverbPos] = clamp_s16(rev_r[f] + (wet_r >> 4));
-                sReverbPos = (sReverbPos + 1) & (REVERB_BUF_LEN - 1);
-
-                acc_l += (wet_l * sReverbDepthL) >> 8;
-                acc_r += (wet_r * sReverbDepthR) >> 8;
+                /* Hardware reverb runs at half rate (22050 Hz); anti-alias input & linearly interpolate output */
+                int32_t rout_l, rout_r;
+                sReverbTick = !sReverbTick;
+                if (sReverbTick) {
+                    int32_t avg_l = (sReverbInPrevL + rev_l[f]) >> 1;
+                    int32_t avg_r = (sReverbInPrevR + rev_r[f]) >> 1;
+                    sReverbInLpL = (avg_l + sReverbInLpL) >> 1;
+                    sReverbInLpR = (avg_r + sReverbInLpR) >> 1;
+                    sReverbPrevOutL = sReverbOutL;
+                    sReverbPrevOutR = sReverbOutR;
+                    reverb_step(clamp_s16(sReverbInLpL), clamp_s16(sReverbInLpR));
+                    rout_l = (sReverbPrevOutL + sReverbOutL) >> 1;
+                    rout_r = (sReverbPrevOutR + sReverbOutR) >> 1;
+                } else {
+                    sReverbInPrevL = rev_l[f];
+                    sReverbInPrevR = rev_r[f];
+                    rout_l = sReverbOutL;
+                    rout_r = sReverbOutR;
+                }
+                acc_l += (rout_l * sReverbDepthL) >> 15;
+                acc_r += (rout_r * sReverbDepthR) >> 15;
             }
 
             acc_l = (acc_l * sSpuMVolL) >> 14;
@@ -836,8 +956,19 @@ void pal_audio_spu_write_reg(u32 addr, u16 val)
         switch (addr) {
         case 0x1F801D80u: sSpuMVolL = spu_reg_to_vol(val); break;
         case 0x1F801D82u: sSpuMVolR = spu_reg_to_vol(val); break;
-        case 0x1F801D84u: sReverbDepthL = ((int16_t)val) >> 7; break;
-        case 0x1F801D86u: sReverbDepthR = ((int16_t)val) >> 7; break;
+        case 0x1F801D84u: sReverbDepthL = (int16_t)val; break;
+        case 0x1F801D86u: sReverbDepthR = (int16_t)val; break;
+        case 0x1F801DA2u:
+            sReverbCur = 0;
+            sReverbOutL = 0;
+            sReverbOutR = 0;
+            sReverbPrevOutL = 0;
+            sReverbPrevOutR = 0;
+            sReverbInPrevL = 0;
+            sReverbInPrevR = 0;
+            sReverbInLpL = 0;
+            sReverbInLpR = 0;
+            break;
         case 0x1F801D88u:
             for (int i = 0; i < 16; i++) {
                 if (val & (1u << i)) voice_key_on(i);
