@@ -294,6 +294,19 @@ def patch_recomp_09(path: Path) -> str:
     )
     text, _ = replace_exact(text, old_life2, new_life2, "recomp_09.c (life bar_x)")
 
+    old_boss_life = (
+        "    cpu->r[2] = (cpu->r[2] | 0x8000u);\n"
+        "    cpu->r[6] = (cpu->r[6] + cpu->r[3]);\n"
+        "    cpu->r[6] = (cpu->r[6] + (uint32_t)(-16));"
+    )
+    new_boss_life = (
+        "    cpu->r[2] = (cpu->r[2] | 0x8000u);\n"
+        "    cpu->r[6] = (cpu->r[6] + cpu->r[3]);\n"
+        "    cpu->r[6] = (cpu->r[6] + (uint32_t)(-16));\n"
+        "    cpu->r[5] = (uint32_t)((int32_t)cpu->r[5] - 32);"
+    )
+    text, _ = replace_exact(text, old_boss_life, new_boss_life, "recomp_09.c (boss life X)")
+
     path.write_text(text, encoding="utf-8")
     return "recomp_09.c: patched"
 

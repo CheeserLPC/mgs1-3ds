@@ -2142,6 +2142,50 @@ static int render_ot_packet_one(const u32 *pkt, int len)
                 if (py[k] <= 4.0f) py[k] = sProjTop;
                 else if (py[k] >= 222.0f) py[k] = sProjBottom;
             }
+        } else if (!is_tex && is_quad && is_gouraud && is_semi && sDispW == 320 &&
+                   rgba[0] == rgba[1] && rgba[2] == rgba[3] &&
+                   fabsf(off_x - 160.0f) <= 2.0f && fabsf(off_y - 112.0f) <= 12.0f) {
+            /* Expand 4:3 radial vignette wedges (e.g. gas_efct.c) to 5:3 widescreen */
+            float dx0 = px[0] - off_x, dy0 = py[0] - off_y;
+            float dx1 = px[1] - off_x, dy1 = py[1] - off_y;
+            float dx2 = px[2] - off_x, dy2 = py[2] - off_y;
+            float dx3 = px[3] - off_x, dy3 = py[3] - off_y;
+            float r2_0 = dx0 * dx0 + dy0 * dy0;
+            float r2_1 = dx1 * dx1 + dy1 * dy1;
+            float r2_2 = dx2 * dx2 + dy2 * dy2;
+            float r2_3 = dx3 * dx3 + dy3 * dy3;
+            if (r2_2 >= 30000.0f && r2_2 <= 58000.0f &&
+                r2_3 >= 30000.0f && r2_3 <= 58000.0f &&
+                r2_0 < r2_2 && r2_1 < r2_3 &&
+                fabsf(px[2] - px[3]) < 120.0f && fabsf(py[2] - py[3]) < 120.0f) {
+                for (int k = 0; k < nverts; k++) {
+                    px[k] = off_x + (px[k] - off_x) * 1.30f;
+                    py[k] = off_y + (py[k] - off_y) * 1.10f;
+                }
+            }
+        } else if (!is_tex && sDispW == 320 && off_x == 0.0f && off_y == 0.0f &&
+                   min_x >= -8.5f && max_x <= 328.5f) {
+            /* Expand 2D HUD/sight edge-anchored masks (e.g. scope/crosshair borders) to 5:3 */
+            if (min_x <= 8.5f && max_x > 8.5f) {
+                for (int k = 0; k < nverts; k++) {
+                    if (px[k] <= 8.5f) px[k] = fminf(px[k], -40.0f);
+                }
+            }
+            if (max_x >= 311.5f && min_x < 311.5f) {
+                for (int k = 0; k < nverts; k++) {
+                    if (px[k] >= 311.5f) px[k] = fmaxf(px[k], 360.0f);
+                }
+            }
+            if (min_y <= 16.5f && max_y >= 40.0f) {
+                for (int k = 0; k < nverts; k++) {
+                    if (py[k] <= 16.5f) py[k] = sProjTop;
+                }
+            }
+            if (max_y >= 216.0f && min_y <= 200.0f) {
+                for (int k = 0; k < nverts; k++) {
+                    if (py[k] >= 216.0f) py[k] = sProjBottom;
+                }
+            }
         }
 
         int start = sVtxCount;
@@ -2188,20 +2232,32 @@ static int render_ot_packet_one(const u32 *pkt, int len)
             float y1 = (float)sign_ext11(xy1 >> 16) + off_y;
 
             if (sVtxCount + 6 > VBO_SCENE_MAX_VERTS) break;
-            float dx = x1 - x0;
-            float dy = y1 - y0;
+            float lx0 = x0, ly0 = y0, lx1 = x1, ly1 = y1;
+            if (sDispW == 320 && off_x == 0.0f && off_y == 0.0f &&
+                fminf(lx0, lx1) >= -8.5f && fmaxf(lx0, lx1) <= 328.5f) {
+                if (lx0 <= 8.5f && lx1 > 8.5f) lx0 = fminf(lx0, -40.0f);
+                else if (lx1 <= 8.5f && lx0 > 8.5f) lx1 = fminf(lx1, -40.0f);
+                if (lx0 >= 311.5f && lx1 < 311.5f) lx0 = fmaxf(lx0, 360.0f);
+                else if (lx1 >= 311.5f && lx0 < 311.5f) lx1 = fmaxf(lx1, 360.0f);
+                if (ly0 <= 16.5f && ly1 >= 40.0f) ly0 = sProjTop;
+                else if (ly1 <= 16.5f && ly0 >= 40.0f) ly1 = sProjTop;
+                if (ly0 >= 216.0f && ly1 <= 200.0f) ly0 = sProjBottom;
+                else if (ly1 >= 216.0f && ly0 <= 200.0f) ly1 = sProjBottom;
+            }
+            float dx = lx1 - lx0;
+            float dy = ly1 - ly0;
             float dlen = sqrtf(dx * dx + dy * dy);
             float nx = (dlen > 0.01f) ? (-dy / dlen) * 0.6f : 0.0f;
             float ny = (dlen > 0.01f) ? (dx / dlen) * 0.6f : 0.6f;
 
             int start = sVtxCount;
             GfxVtx *v = vbo + start;
-            emit_vbo_vtx_rgba(&v[0], x0 - nx, y0 - ny, prev_rgba, 0.0f, 0.0f);
-            emit_vbo_vtx_rgba(&v[1], x0 + nx, y0 + ny, prev_rgba, 0.0f, 0.0f);
-            emit_vbo_vtx_rgba(&v[2], x1 + nx, y1 + ny, next_rgba, 0.0f, 0.0f);
-            emit_vbo_vtx_rgba(&v[3], x0 - nx, y0 - ny, prev_rgba, 0.0f, 0.0f);
-            emit_vbo_vtx_rgba(&v[4], x1 + nx, y1 + ny, next_rgba, 0.0f, 0.0f);
-            emit_vbo_vtx_rgba(&v[5], x1 - nx, y1 - ny, next_rgba, 0.0f, 0.0f);
+            emit_vbo_vtx_rgba(&v[0], lx0 - nx, ly0 - ny, prev_rgba, 0.0f, 0.0f);
+            emit_vbo_vtx_rgba(&v[1], lx0 + nx, ly0 + ny, prev_rgba, 0.0f, 0.0f);
+            emit_vbo_vtx_rgba(&v[2], lx1 + nx, ly1 + ny, next_rgba, 0.0f, 0.0f);
+            emit_vbo_vtx_rgba(&v[3], lx0 - nx, ly0 - ny, prev_rgba, 0.0f, 0.0f);
+            emit_vbo_vtx_rgba(&v[4], lx1 + nx, ly1 + ny, next_rgba, 0.0f, 0.0f);
+            emit_vbo_vtx_rgba(&v[5], lx1 - nx, ly1 - ny, next_rgba, 0.0f, 0.0f);
             record_batch(start, 6, blend_mode, 1, NULL);
 
             if (!is_poly) break;
@@ -2331,11 +2387,20 @@ static int render_ot_packet_one(const u32 *pkt, int len)
                 record_batch(start, 6, blend_mode, 2, tex);
             }
         } else {
+            bool is_scanline = (sDispW == 320 && x0 <= 4.0f && x1 >= 316.0f && (y1 - y0) <= 1.5f);
             if (sDispW == 320 && x0 <= 4.0f && x1 >= 316.0f) {
                 x0 = fminf(x0, -40.0f);
                 x1 = fmaxf(x1, 360.0f);
-                if (y0 <= 4.0f) y0 = sProjTop;
-                if (y1 >= 222.0f) y1 = sProjBottom;
+                if ((y1 - y0) > 4.0f) {
+                    if (y0 <= 10.0f) y0 = sProjTop;
+                    if (y1 >= 222.0f) y1 = sProjBottom;
+                }
+            } else if (sDispW == 320 && off_x == 0.0f && off_y == 0.0f &&
+                       x0 >= -8.5f && x1 <= 328.5f) {
+                if (x0 <= 8.5f && x1 > 8.5f) x0 = fminf(x0, -40.0f);
+                if (x1 >= 311.5f && x0 < 311.5f) x1 = fmaxf(x1, 360.0f);
+                if (y0 <= 16.5f && y1 >= 40.0f) y0 = sProjTop;
+                if (y1 >= 216.0f && y0 <= 200.0f) y1 = sProjBottom;
             }
             int start = sVtxCount;
             GfxVtx *v = vbo + start;
@@ -2346,6 +2411,40 @@ static int render_ot_packet_one(const u32 *pkt, int len)
             emit_vbo_vtx_rgba(&v[4], x1, y1, rgba, 0.0f, 0.0f);
             emit_vbo_vtx_rgba(&v[5], x0, y1, rgba, 0.0f, 0.0f);
             record_batch(start, 6, blend_mode, 1, NULL);
+            if (is_scanline) {
+                float extra_ys[4];
+                int n_extra = 0;
+                if (y0 >= 7.5f && y0 <= 8.5f) {
+                    for (float ey = y0 - 2.0f; ey >= sProjTop - 0.5f && n_extra < 4; ey -= 2.0f) {
+                        extra_ys[n_extra++] = ey;
+                    }
+                } else if (y0 >= 229.5f && y0 <= 230.5f) {
+                    for (float ey = y0 + 2.0f; ey < sProjBottom - 0.5f && n_extra < 4; ey += 2.0f) {
+                        extra_ys[n_extra++] = ey;
+                    }
+                } else if (y0 >= -0.5f && y0 <= 0.5f && sProjTop < -1.0f) {
+                    for (float ey = y0 - 2.0f; ey >= sProjTop - 0.5f && n_extra < 4; ey -= 2.0f) {
+                        extra_ys[n_extra++] = ey;
+                    }
+                } else if (y0 >= 221.5f && y0 <= 222.5f && sProjBottom > 224.0f) {
+                    for (float ey = y0 + 2.0f; ey < sProjBottom - 0.5f && n_extra < 4; ey += 2.0f) {
+                        extra_ys[n_extra++] = ey;
+                    }
+                }
+                for (int ei = 0; ei < n_extra && sVtxCount + 6 <= VBO_SCENE_MAX_VERTS; ei++) {
+                    float ey0 = extra_ys[ei];
+                    float ey1 = ey0 + (y1 - y0);
+                    int estart = sVtxCount;
+                    GfxVtx *ev = vbo + estart;
+                    emit_vbo_vtx_rgba(&ev[0], x0, ey0, rgba, 0.0f, 0.0f);
+                    emit_vbo_vtx_rgba(&ev[1], x1, ey0, rgba, 0.0f, 0.0f);
+                    emit_vbo_vtx_rgba(&ev[2], x1, ey1, rgba, 0.0f, 0.0f);
+                    emit_vbo_vtx_rgba(&ev[3], x0, ey0, rgba, 0.0f, 0.0f);
+                    emit_vbo_vtx_rgba(&ev[4], x1, ey1, rgba, 0.0f, 0.0f);
+                    emit_vbo_vtx_rgba(&ev[5], x0, ey1, rgba, 0.0f, 0.0f);
+                    record_batch(estart, 6, blend_mode, 1, NULL);
+                }
+            }
         }
         return idx;
     }

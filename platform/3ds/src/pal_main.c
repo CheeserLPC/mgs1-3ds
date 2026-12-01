@@ -76,8 +76,8 @@ void pal_fps_update(void)
         return;
     }
     double fps = (double)sFrames * (double)SYSCLOCK_ARM11 / (double)dt;
-    const char *color = (fps >= 50.0) ? CONSOLE_GREEN
-                      : ((fps >= 30.0) ? CONSOLE_YELLOW : CONSOLE_RED);
+    const char *color = (fps >= 23.0) ? CONSOLE_GREEN
+                      : ((fps > 10.0) ? CONSOLE_YELLOW : CONSOLE_RED);
     int saved_x = sBottomConsole.cursorX;
     int saved_y = sBottomConsole.cursorY;
     printf("\x1b[1;31H%s%5.1f FPS" CONSOLE_RESET, color, fps);
