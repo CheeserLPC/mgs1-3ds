@@ -397,6 +397,37 @@ def patch_fog_overlay(path: Path, optional: bool = False) -> str:
             return f"overlays/{path.name}: skipped (deduped to shared)"
         raise RuntimeError(f"{path.name}: FogBoundChanl marker not found")
     text, changed = widen_gte_functions(text, "3")
+
+    old_bound_clip = (
+        "    cpu->r[2] = 0x800B0000u;\n"
+        "    cpu->r[25] = (cpu->r[2] + (uint32_t)(-18064));\n"
+        "    cpu->r[15] = ps1_lwl(cpu, cpu->r[25] + (uint32_t)3, cpu->r[15]);\n"
+        "    cpu->r[15] = ps1_lwr(cpu, cpu->r[25] + (uint32_t)0, cpu->r[15]);\n"
+        "    cpu->r[1] = 0x1F800000u;\n"
+        "    ps1_swl(cpu, cpu->r[1] + (uint32_t)147, cpu->r[15]);\n"
+        "    cpu->r[1] = 0x1F800000u;\n"
+        "    ps1_swr(cpu, cpu->r[1] + (uint32_t)144, cpu->r[15]);\n"
+        "    cpu->r[2] = 0x800B0000u;\n"
+        "    cpu->r[25] = (cpu->r[2] + (uint32_t)(-18068));\n"
+        "    cpu->r[15] = ps1_lwl(cpu, cpu->r[25] + (uint32_t)3, cpu->r[15]);\n"
+        "    cpu->r[15] = ps1_lwr(cpu, cpu->r[25] + (uint32_t)0, cpu->r[15]);\n"
+        "    cpu->r[1] = 0x1F800000u;\n"
+        "    ps1_swl(cpu, cpu->r[1] + (uint32_t)151, cpu->r[15]);\n"
+        "    cpu->r[1] = 0x1F800000u;\n"
+        "    ps1_swr(cpu, cpu->r[1] + (uint32_t)148, cpu->r[15]);"
+    )
+    new_bound_clip = (
+        "    /* 3DS Widescreen: widen fog DG_Bound scratchpad clip rect from [-160..160]x[-112..112] to [-420..420]x[-240..240] */\n"
+        "    cpu->r[1] = 0x1F800000u;\n"
+        "    ps1_w16(cpu, cpu->r[1] + (uint32_t)144, (uint16_t)(int16_t)420);\n"
+        "    ps1_w16(cpu, cpu->r[1] + (uint32_t)146, (uint16_t)(int16_t)240);\n"
+        "    ps1_w16(cpu, cpu->r[1] + (uint32_t)148, (uint16_t)(int16_t)(-420));\n"
+        "    ps1_w16(cpu, cpu->r[1] + (uint32_t)150, (uint16_t)(int16_t)(-240));"
+    )
+    if old_bound_clip in text:
+        text = text.replace(old_bound_clip, new_bound_clip, 1)
+        changed = True
+
     if changed:
         path.write_text(text, encoding="utf-8")
         return f"overlays/{path.name}: patched"
