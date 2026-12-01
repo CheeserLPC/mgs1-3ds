@@ -38,7 +38,7 @@ def widen_frustum_block(text: str, reg: str) -> str:
 
 def patch_recomp_01(path: Path) -> str:
     text = path.read_text(encoding="utf-8")
-    if "cpu->r[2] = ((int32_t)cpu->r[6] < 201 ? 1u : 0u);" in text:
+    if "cpu->r[2] = ((int32_t)cpu->r[6] < 261 ? 1u : 0u);" in text:
         return "recomp_01.c: already patched"
 
     old_1 = (
@@ -73,8 +73,8 @@ def patch_recomp_01(path: Path) -> str:
         "      cpu->r[2] = ((int32_t)cpu->r[8] < (-112) ? 1u : 0u);"
     )
     new_1 = (
-        old_1.replace("< 161", "< 201")
-        .replace("< (-160)", "< (-200)")
+        old_1.replace("< 161", "< 261")
+        .replace("< (-160)", "< (-260)")
         .replace("< 113", "< 161")
         .replace("< (-112)", "< (-160)")
     )
@@ -110,8 +110,8 @@ def patch_recomp_01(path: Path) -> str:
         "      cpu->r[2] = ((int32_t)cpu->r[10] < (-112) ? 1u : 0u);"
     )
     new_2 = (
-        old_2.replace("< 161", "< 201")
-        .replace("< (-160)", "< (-200)")
+        old_2.replace("< 161", "< 261")
+        .replace("< (-160)", "< (-260)")
         .replace("< 113", "< 161")
         .replace("< (-112)", "< (-160)")
     )
