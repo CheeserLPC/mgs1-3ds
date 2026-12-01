@@ -109,6 +109,8 @@ void ps1_pump_vblank(Ps1Cpu *cpu);
 void ps1_cd_tick(Ps1Cpu *cpu);
 void ps1_spu_tick(Ps1Cpu *cpu);
 int  ps1_mmio_consume_gfx_dirty(void);
+extern u8 g_ps1_has_pending_ot;
+void ps1_mmio_flush_pending_ot(Ps1Cpu *cpu);
 
 #ifdef __cplusplus
 }

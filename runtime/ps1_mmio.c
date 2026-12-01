@@ -119,15 +119,27 @@ static struct {
     u8  gfx_frame_dirty;
 } g_mmio;
 
+u8 g_ps1_has_pending_ot = 0;
+static u32 s_pending_ot_madr = 0;
+
 int ps1_mmio_consume_gfx_dirty(void) {
     int d = g_mmio.gfx_frame_dirty;
     g_mmio.gfx_frame_dirty = 0;
     return d;
 }
 
+void ps1_mmio_flush_pending_ot(Ps1Cpu *cpu) {
+    if (!g_ps1_has_pending_ot || !cpu || !cpu->ram) return;
+    u32 madr = s_pending_ot_madr;
+    g_ps1_has_pending_ot = 0;
+    pal_gfx_draw_ot(madr, cpu->ram);
+}
+
 void ps1_mmio_init(Ps1Cpu *cpu) {
     (void)cpu;
     memset(&g_mmio, 0, sizeof(g_mmio));
+    g_ps1_has_pending_ot = 0;
+    s_pending_ot_madr = 0;
     g_mmio.dpcr = 0x07654321u;
     g_mmio.sio_pad_cache = 0xFFFFu;
     g_mmio.cd_disc_num = 1;
@@ -192,7 +204,11 @@ static void dma_run_channel(Ps1Cpu *cpu, int ch) {
             if (s_ot_count <= 5) {
                 pal_3ds_log("[DMA2 OT #%u] madr=0x%08X\n", s_ot_count, madr);
             }
-            pal_gfx_draw_ot(madr, cpu->ram);
+            if (g_ps1_has_pending_ot) {
+                ps1_mmio_flush_pending_ot(cpu);
+            }
+            s_pending_ot_madr = madr;
+            g_ps1_has_pending_ot = 1;
             g_mmio.gfx_frame_dirty = 1;
         } else {
             u32 bs = d->bcr & 0xFFFFu;
@@ -1151,6 +1167,9 @@ void ps1_mmio_write(Ps1Cpu *cpu, u32 phys_addr, u32 val, int size) {
     if (phys_addr == 0x1F801814u) {
         static int s_gp1_logs = 0;
         if (s_gp1_logs < 10) { s_gp1_logs++; pal_3ds_log("[GP1] 0x%08X\n", val); }
+        if (((val >> 24) & 0xFFu) <= 0x01u) {
+            g_ps1_has_pending_ot = 0;
+        }
         pal_gfx_gp1(val);
         return;
     }

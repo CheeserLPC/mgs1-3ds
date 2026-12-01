@@ -36,6 +36,10 @@ void ps1_recomp_entry(Ps1Cpu *cpu) {
 }
 
 void ps1_call_indirect(Ps1Cpu *cpu, u32 addr) {
+    if (__builtin_expect(g_ps1_has_pending_ot, 0) &&
+        cpu->r[31] == 0x80014FDCu && cpu->r[18] <= 7u) {
+        ps1_mmio_flush_pending_ot(cpu);
+    }
     u32 phys = addr & 0x1FFFFFFFu;
     if (phys == 0x000000A0u) {
         ps1_bios_a0(cpu);

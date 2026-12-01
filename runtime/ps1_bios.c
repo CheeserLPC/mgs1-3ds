@@ -443,6 +443,9 @@ void ps1_pump_vblank(Ps1Cpu *cpu) {
     static u32 s_prev_ot_cnt = 0;
     extern u32 pal_gfx_get_ot_count(void) __attribute__((weak));
     u32 cur_ot_cnt = pal_gfx_get_ot_count ? pal_gfx_get_ot_count() : g_bios.vblank_ticks;
+    if (g_ps1_has_pending_ot) {
+        ps1_mmio_flush_pending_ot(cpu);
+    }
     if (ps1_mmio_consume_gfx_dirty()) {
         pal_gfx_end_frame();
         pal_gfx_begin_frame();

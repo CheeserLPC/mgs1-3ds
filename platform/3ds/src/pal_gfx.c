@@ -126,17 +126,32 @@ typedef struct {
     float u, v;
 } GfxVtx;
 
-#define VBO_MAX_VERTS 16384
+#define VBO_MAX_VERTS       16384
+#define VBO_SCENE_MAX_VERTS (VBO_MAX_VERTS - 64)
+
+#define FB_TEX_SENTINEL_CUR  ((C3D_Tex *)(uintptr_t)1U)
+#define FB_TEX_SENTINEL_PREV ((C3D_Tex *)(uintptr_t)2U)
 
 static bool sC3dReady = false;
 static bool sInFrame  = false;
 static C3D_RenderTarget *sTopTarget = NULL;
+static C3D_Tex sPoolTex[3];
+static C3D_RenderTarget *sPoolTarget[3] = { NULL, NULL, NULL };
+static bool sPoolReady = false;
+static int sFbSlot[2] = { 0, 1 };
+static int sScratchSlot = 2;
+static u8 sClearPoolMask = 0x07U;
+static int sFrameFbBuf = 0;
+static bool sFrameFbBufSet = false;
+static bool sFrameUsedVramBlit = false;
 static DVLB_s *sVshaderDvlb = NULL;
 static shaderProgram_s sShaderProg;
 static int sProjLoc = -1;
 static C3D_Mtx sOrthoProj;
 static C3D_TexEnv sTevColorOnly;
 static C3D_TexEnv sTevTextured;
+static C3D_TexEnv sTevFbTextured;
+static C3D_TexEnv sTevPassthrough;
 static GfxVtx *sVboBufs[2] = { NULL, NULL };
 static C3D_BufInfo sVboBufInfo[2];
 static int sVboIdx = 0;
@@ -231,7 +246,6 @@ static int sActiveSlotCount = 0;
 static s16 sTexHash[TEX_HASH_SIZE];
 static bool sTexHashInit = false;
 static u32 sFrameCounter = 1;
-static u32 sFbTexFrames = 0;
 
 static u32      sMruVramGen = 0;
 static u16      sMruTpage = 0, sMruClut = 0, sMruW = 0, sMruH = 0;
@@ -320,6 +334,7 @@ static void apply_disp_projection(u16 w, u16 h, u16 vis_h)
     sProjTop    = top;
     sProjBottom = bottom;
     sScissorDirty = true;
+    sClearPoolMask = 0x07U;
     Mtx_OrthoTilt(&sOrthoProj, left, right, bottom, top, -1.0f, 1.0f, true);
 }
 
@@ -352,6 +367,36 @@ static void ensure_c3d_init(void)
     C3D_TexEnvSrc(&sTevTextured, C3D_Both, GPU_TEXTURE0, GPU_PRIMARY_COLOR, 0);
     C3D_TexEnvFunc(&sTevTextured, C3D_Both, GPU_MODULATE);
     C3D_TexEnvScale(&sTevTextured, C3D_RGB, GPU_TEVSCALE_2);
+
+    C3D_TexEnvInit(&sTevFbTextured);
+    C3D_TexEnvSrc(&sTevFbTextured, C3D_RGB, GPU_TEXTURE0, GPU_PRIMARY_COLOR, 0);
+    C3D_TexEnvFunc(&sTevFbTextured, C3D_RGB, GPU_MODULATE);
+    C3D_TexEnvScale(&sTevFbTextured, C3D_RGB, GPU_TEVSCALE_2);
+    C3D_TexEnvSrc(&sTevFbTextured, C3D_Alpha, GPU_PRIMARY_COLOR, 0, 0);
+    C3D_TexEnvFunc(&sTevFbTextured, C3D_Alpha, GPU_REPLACE);
+
+    C3D_TexEnvInit(&sTevPassthrough);
+    C3D_TexEnvSrc(&sTevPassthrough, C3D_Both, GPU_TEXTURE0, 0, 0);
+    C3D_TexEnvFunc(&sTevPassthrough, C3D_Both, GPU_REPLACE);
+
+    bool pool_ok = true;
+    for (int i = 0; i < 3; i++) {
+        if (!C3D_TexInitVRAM(&sPoolTex[i], 256, 512, GPU_RGBA8)) {
+            pool_ok = false;
+            break;
+        }
+        C3D_TexSetFilter(&sPoolTex[i], GPU_NEAREST, GPU_NEAREST);
+        C3D_TexSetWrap(&sPoolTex[i], GPU_CLAMP_TO_EDGE, GPU_CLAMP_TO_EDGE);
+        sPoolTarget[i] = C3D_RenderTargetCreateFromTex(&sPoolTex[i], GPU_TEXFACE_2D, 0, -1);
+        if (!sPoolTarget[i]) {
+            pool_ok = false;
+            break;
+        }
+    }
+    if (!pool_ok) {
+        pal_3ds_log("[GFX] sPoolTex/sPoolTarget init failed; framebuffer post-FX disabled\n");
+    }
+    sPoolReady = pool_ok;
 
     for (int i = 0; i < 2; i++) {
         sVboBufs[i] = (GfxVtx *)linearAlloc(VBO_MAX_VERTS * sizeof(GfxVtx));
@@ -393,9 +438,6 @@ static C3D_Tex *get_psx_texture(u16 tpage, u16 clut, u8 u0, u8 v0, u16 w, u16 h,
     tpage &= 0x019FU; /* Ignore ABR blend mode bits so shared textures reuse one cache slot */
 
     int tp = (tpage >> 7) & 3;
-    if (tp == 2 && ((tpage & 0x0F) << 6) < 640 && (((tpage >> 4) & 1) << 8) == 0) {
-        sFbTexFrames = 4U;
-    }
     u16 effective_clut = (tp >= 2) ? 0 : clut;
 
     if (sMruTex != NULL && sMruVramGen == sVramGen &&
@@ -942,6 +984,25 @@ done:
     *out_b = sc_b;
 }
 
+static inline bool is_psx_fb_tpage(u16 tpage, int min_u)
+{
+    int tp = (tpage >> 7) & 3;
+    int tpage_x = (tpage & 0x0F) << 6;
+    int tpage_y = ((tpage >> 4) & 1) << 8;
+    return sPoolReady && tp == 2 && tpage_y == 0 &&
+           (tpage_x + min_u) < 640 && sDispW == 320 && sDispH <= 240;
+}
+
+static inline void fb_screen_to_uv(float sx, float sy, float *out_u, float *out_v)
+{
+    float span_x = sProjRight - sProjLeft;
+    float span_y = sProjBottom - sProjTop;
+    float px = (sProjBottom - sy) * (240.0f / span_y);
+    float py = (sProjRight  - sx) * (400.0f / span_x);
+    *out_u = px * (1.0f / 256.0f);
+    *out_v = py * (1.0f / 512.0f);
+}
+
 static void record_batch(int start, int nverts, int target_blend, int target_tev, C3D_Tex *target_tex)
 {
     bool sc_on = false;
@@ -951,7 +1012,7 @@ static void record_batch(int start, int nverts, int target_blend, int target_tev
     bool state_changed = (sBatchCount == 0) ||
                          (target_blend != sCurBlend) ||
                          (target_tev != sCurTev) ||
-                         (target_tev == 2 && target_tex != sCurTex) ||
+                         (target_tev >= 2 && target_tex != sCurTex) ||
                          (sc_on != sCurScOn) ||
                          (sc_on && (sc_l != sCurScL || sc_t != sCurScT || sc_r != sCurScR || sc_b != sCurScB));
     if (state_changed) {
@@ -969,7 +1030,7 @@ static void record_batch(int start, int nverts, int target_blend, int target_tev
             b->tex   = target_tex;
             sCurBlend = target_blend;
             sCurTev   = target_tev;
-            if (target_tev == 2) sCurTex = target_tex;
+            if (target_tev >= 2) sCurTex = target_tex;
             sCurScOn  = sc_on;
             sCurScL   = sc_l;
             sCurScT   = sc_t;
@@ -1026,7 +1087,7 @@ static void draw_vram_dispbuf_vbo(int buf)
         memset(dst + (30U * tiles_x << 6), 0, (size_t)2U * tiles_x * 128U);
         GSPGPU_FlushDataCache(sDispSliceTex[s].data, (size_t)w * 256U * 2U);
 
-        if (sVtxCount + 6 > VBO_MAX_VERTS) break;
+        if (sVtxCount + 6 > VBO_SCENE_MAX_VERTS) break;
         float vis_h = (sDispVisH > 0 && sDispVisH <= 240) ? (float)sDispVisH : 240.0f;
         float v_top = 1.0f;
         float v_bot = 1.0f - (vis_h / 256.0f);
@@ -1059,7 +1120,9 @@ void pal_gfx_begin_frame(void)
     if (sInFrame) return;
     sInFrame = true;
     sFrameCounter++;
-    if (sFbTexFrames > 0U) sFbTexFrames--;
+    sFrameFbBuf = (sDispX >= 320 || sDispY >= 240) ? 1 : 0;
+    sFrameFbBufSet = false;
+    sFrameUsedVramBlit = false;
 
     sVboIdx ^= 1;
     sVtxCount   = 0;
@@ -1071,8 +1134,27 @@ void pal_gfx_begin_frame(void)
 
     int disp_buf = (sDispX >= 320 || sDispY >= 240) ? 1 : 0;
     if (sDispEnabled && sDispBufDirty[disp_buf]) {
+        sFrameUsedVramBlit = true;
         draw_vram_dispbuf_vbo(disp_buf);
         sDispBufDirty[disp_buf] = false;
+    }
+}
+
+static void apply_c3d_blend(int mode)
+{
+    switch (mode) {
+        case 1: /* ABR 1: B + F */
+            C3D_AlphaBlend(GPU_BLEND_ADD, GPU_BLEND_ADD, GPU_ONE, GPU_ONE, GPU_ZERO, GPU_ONE);
+            break;
+        case 2: /* ABR 2: B - F */
+            C3D_AlphaBlend(GPU_BLEND_REVERSE_SUBTRACT, GPU_BLEND_ADD, GPU_ONE, GPU_ONE, GPU_ZERO, GPU_ONE);
+            break;
+        case 3: /* ABR 3: B + 0.25*F */
+            C3D_AlphaBlend(GPU_BLEND_ADD, GPU_BLEND_ADD, GPU_SRC_ALPHA, GPU_ONE, GPU_ZERO, GPU_ONE);
+            break;
+        default: /* ABR 0 / opaque: 0.5*B + 0.5*F or SRC_ALPHA */
+            C3D_AlphaBlend(GPU_BLEND_ADD, GPU_BLEND_ADD, GPU_SRC_ALPHA, GPU_ONE_MINUS_SRC_ALPHA, GPU_SRC_ALPHA, GPU_ONE_MINUS_SRC_ALPHA);
+            break;
     }
 }
 
@@ -1087,8 +1169,27 @@ void pal_gfx_end_frame(void)
         return;
     }
 
-    C3D_RenderTargetClear(sTopTarget, C3D_CLEAR_COLOR, 0x000000FFU, 0);
-    C3D_FrameDrawOn(sTopTarget);
+    GfxVtx *vbo = sVboBufs[sVboIdx];
+    int copy_vtx_start = sVtxCount;
+    int flush_verts = sVtxCount;
+    if (sPoolReady) {
+        float u00, v00, u10, v10, u11, v11, u01, v01;
+        fb_screen_to_uv(sProjLeft,  sProjTop,    &u00, &v00);
+        fb_screen_to_uv(sProjRight, sProjTop,    &u10, &v10);
+        fb_screen_to_uv(sProjRight, sProjBottom, &u11, &v11);
+        fb_screen_to_uv(sProjLeft,  sProjBottom, &u01, &v01);
+        GfxVtx *cv = vbo + copy_vtx_start;
+        emit_vbo_vtx_rgba(&cv[0], sProjLeft,  sProjTop,    0xFFFFFFFFU, u00, v00);
+        emit_vbo_vtx_rgba(&cv[1], sProjRight, sProjTop,    0xFFFFFFFFU, u10, v10);
+        emit_vbo_vtx_rgba(&cv[2], sProjRight, sProjBottom, 0xFFFFFFFFU, u11, v11);
+        emit_vbo_vtx_rgba(&cv[3], sProjLeft,  sProjTop,    0xFFFFFFFFU, u00, v00);
+        emit_vbo_vtx_rgba(&cv[4], sProjRight, sProjBottom, 0xFFFFFFFFU, u11, v11);
+        emit_vbo_vtx_rgba(&cv[5], sProjLeft,  sProjBottom, 0xFFFFFFFFU, u01, v01);
+        flush_verts += 6;
+    }
+    if (flush_verts > 0) {
+        GSPGPU_FlushDataCache(vbo, (u32)flush_verts * (u32)sizeof(GfxVtx));
+    }
 
     C3D_BindProgram(&sShaderProg);
     C3D_FVUnifMtx4x4(GPU_VERTEX_SHADER, sProjLoc, &sOrthoProj);
@@ -1101,59 +1202,138 @@ void pal_gfx_end_frame(void)
 
     C3D_DepthTest(false, GPU_ALWAYS, GPU_WRITE_COLOR);
     C3D_CullFace(GPU_CULL_NONE);
-    C3D_AlphaBlend(GPU_BLEND_ADD, GPU_BLEND_ADD, GPU_SRC_ALPHA, GPU_ONE_MINUS_SRC_ALPHA, GPU_SRC_ALPHA, GPU_ONE_MINUS_SRC_ALPHA);
-    C3D_SetScissor(GPU_SCISSOR_DISABLE, 0, 0, 0, 0);
-
-    GfxVtx *vbo = sVboBufs[sVboIdx];
-    if (sVtxCount > 0) {
-        GSPGPU_FlushDataCache(vbo, (u32)sVtxCount * (u32)sizeof(GfxVtx));
-    }
-
     C3D_SetBufInfo(&sVboBufInfo[sVboIdx]);
 
-    int sub_blend = 0;
-    int sub_tev = 0;
-    C3D_Tex *sub_tex = NULL;
-    bool sub_sc_on = false;
-    u16 sub_sc_l = 0, sub_sc_t = 0, sub_sc_r = 0, sub_sc_b = 0;
-    for (int bi = 0; bi < sBatchCount; bi++) {
-        const DrawBatch *b = &sDrawBatches[bi];
-        if (b->sc_on != sub_sc_on ||
-            (b->sc_on && (b->sc_l != sub_sc_l || b->sc_t != sub_sc_t || b->sc_r != sub_sc_r || b->sc_b != sub_sc_b))) {
-            sub_sc_on = b->sc_on;
-            if (sub_sc_on) {
-                sub_sc_l = b->sc_l; sub_sc_t = b->sc_t; sub_sc_r = b->sc_r; sub_sc_b = b->sc_b;
-                C3D_SetScissor(GPU_SCISSOR_NORMAL, sub_sc_l, sub_sc_t, sub_sc_r, sub_sc_b);
-            } else {
-                C3D_SetScissor(GPU_SCISSOR_DISABLE, 0, 0, 0, 0);
+    if (sPoolReady) {
+        int cur_buf = sFrameFbBuf;
+        int prev_buf = 1 - cur_buf;
+        int active_slot = sFbSlot[cur_buf];
+        int prev_slot = sFbSlot[prev_buf];
+        int snap_slot = -1;
+        bool non_self_dirty = false;
+        int mid_snaps = 0;
+
+        C3D_FrameDrawOn(sPoolTarget[active_slot]);
+        C3D_SetViewport(0, 0, 240, 400);
+        if ((sClearPoolMask & (1U << active_slot)) || sFrameUsedVramBlit) {
+            C3D_RenderTargetClear(sPoolTarget[active_slot], C3D_CLEAR_COLOR, 0x000000FFU, 0);
+            sClearPoolMask &= (u8)~(1U << active_slot);
+        }
+
+        C3D_AlphaBlend(GPU_BLEND_ADD, GPU_BLEND_ADD, GPU_SRC_ALPHA, GPU_ONE_MINUS_SRC_ALPHA, GPU_SRC_ALPHA, GPU_ONE_MINUS_SRC_ALPHA);
+        C3D_SetScissor(GPU_SCISSOR_DISABLE, 0, 0, 0, 0);
+
+        int sub_blend = 0;
+        int sub_tev = 0;
+        C3D_Tex *sub_tex = NULL;
+        bool sub_sc_on = false;
+        u16 sub_sc_l = 0, sub_sc_t = 0, sub_sc_r = 0, sub_sc_b = 0;
+
+        for (int bi = 0; bi < sBatchCount; bi++) {
+            const DrawBatch *b = &sDrawBatches[bi];
+            C3D_Tex *real_tex = b->tex;
+            int real_tev = (int)b->tev;
+
+            if (b->tex == FB_TEX_SENTINEL_PREV) {
+                real_tex = &sPoolTex[prev_slot];
+            } else if (b->tex == FB_TEX_SENTINEL_CUR) {
+                if (snap_slot < 0 || (non_self_dirty && mid_snaps < 4)) {
+                    int dst_slot = sScratchSlot;
+                    C3D_FrameDrawOn(sPoolTarget[dst_slot]);
+                    C3D_SetViewport(0, 0, 240, 400);
+                    C3D_SetScissor(GPU_SCISSOR_DISABLE, 0, 0, 0, 0);
+                    C3D_AlphaBlend(GPU_BLEND_ADD, GPU_BLEND_ADD, GPU_ONE, GPU_ZERO, GPU_ONE, GPU_ZERO);
+                    C3D_TexBind(0, &sPoolTex[active_slot]);
+                    C3D_SetTexEnv(0, &sTevPassthrough);
+                    C3D_DrawArrays(GPU_TRIANGLES, copy_vtx_start, 6);
+
+                    snap_slot = active_slot;
+                    sScratchSlot = active_slot;
+                    active_slot = dst_slot;
+                    sFbSlot[cur_buf] = active_slot;
+                    non_self_dirty = false;
+                    mid_snaps++;
+
+                    sub_sc_on = false;
+                    sub_blend = -1;
+                    sub_tev = -1;
+                    sub_tex = NULL;
+                }
+                real_tex = &sPoolTex[snap_slot];
+            }
+
+            if (b->sc_on != sub_sc_on ||
+                (b->sc_on && (b->sc_l != sub_sc_l || b->sc_t != sub_sc_t || b->sc_r != sub_sc_r || b->sc_b != sub_sc_b))) {
+                sub_sc_on = b->sc_on;
+                if (sub_sc_on) {
+                    sub_sc_l = b->sc_l; sub_sc_t = b->sc_t; sub_sc_r = b->sc_r; sub_sc_b = b->sc_b;
+                    C3D_SetScissor(GPU_SCISSOR_NORMAL, sub_sc_l, sub_sc_t, sub_sc_r, sub_sc_b);
+                } else {
+                    C3D_SetScissor(GPU_SCISSOR_DISABLE, 0, 0, 0, 0);
+                }
+            }
+            if ((int)b->blend != sub_blend) {
+                sub_blend = (int)b->blend;
+                apply_c3d_blend(sub_blend);
+            }
+            if (real_tev >= 2 && real_tex != sub_tex) {
+                C3D_TexBind(0, real_tex);
+                sub_tex = real_tex;
+            }
+            if (real_tev != sub_tev) {
+                sub_tev = real_tev;
+                C3D_SetTexEnv(0, (sub_tev == 3) ? &sTevFbTextured
+                               : ((sub_tev == 2) ? &sTevTextured : &sTevColorOnly));
+            }
+            C3D_DrawArrays(GPU_TRIANGLES, b->start, b->count);
+            if (b->tex != FB_TEX_SENTINEL_CUR) {
+                non_self_dirty = true;
             }
         }
-        if ((int)b->blend != sub_blend) {
-            sub_blend = (int)b->blend;
-            switch (sub_blend) {
-                case 1: /* ABR 1: B + F */
-                    C3D_AlphaBlend(GPU_BLEND_ADD, GPU_BLEND_ADD, GPU_ONE, GPU_ONE, GPU_ZERO, GPU_ONE);
-                    break;
-                case 2: /* ABR 2: B - F */
-                    C3D_AlphaBlend(GPU_BLEND_REVERSE_SUBTRACT, GPU_BLEND_ADD, GPU_ONE, GPU_ONE, GPU_ZERO, GPU_ONE);
-                    break;
-                case 3: /* ABR 3: B + 0.25*F */
-                    C3D_AlphaBlend(GPU_BLEND_ADD, GPU_BLEND_ADD, GPU_SRC_ALPHA, GPU_ONE, GPU_ZERO, GPU_ONE);
-                    break;
-                default: /* ABR 0 / opaque: 0.5*B + 0.5*F or SRC_ALPHA */
-                    C3D_AlphaBlend(GPU_BLEND_ADD, GPU_BLEND_ADD, GPU_SRC_ALPHA, GPU_ONE_MINUS_SRC_ALPHA, GPU_SRC_ALPHA, GPU_ONE_MINUS_SRC_ALPHA);
-                    break;
+
+        C3D_FrameDrawOn(sTopTarget);
+        C3D_SetScissor(GPU_SCISSOR_DISABLE, 0, 0, 0, 0);
+        C3D_AlphaBlend(GPU_BLEND_ADD, GPU_BLEND_ADD, GPU_ONE, GPU_ZERO, GPU_ONE, GPU_ZERO);
+        C3D_TexBind(0, &sPoolTex[active_slot]);
+        C3D_SetTexEnv(0, &sTevPassthrough);
+        C3D_DrawArrays(GPU_TRIANGLES, copy_vtx_start, 6);
+    } else {
+        C3D_RenderTargetClear(sTopTarget, C3D_CLEAR_COLOR, 0x000000FFU, 0);
+        C3D_FrameDrawOn(sTopTarget);
+        C3D_AlphaBlend(GPU_BLEND_ADD, GPU_BLEND_ADD, GPU_SRC_ALPHA, GPU_ONE_MINUS_SRC_ALPHA, GPU_SRC_ALPHA, GPU_ONE_MINUS_SRC_ALPHA);
+        C3D_SetScissor(GPU_SCISSOR_DISABLE, 0, 0, 0, 0);
+
+        int sub_blend = 0;
+        int sub_tev = 0;
+        C3D_Tex *sub_tex = NULL;
+        bool sub_sc_on = false;
+        u16 sub_sc_l = 0, sub_sc_t = 0, sub_sc_r = 0, sub_sc_b = 0;
+        for (int bi = 0; bi < sBatchCount; bi++) {
+            const DrawBatch *b = &sDrawBatches[bi];
+            if (b->sc_on != sub_sc_on ||
+                (b->sc_on && (b->sc_l != sub_sc_l || b->sc_t != sub_sc_t || b->sc_r != sub_sc_r || b->sc_b != sub_sc_b))) {
+                sub_sc_on = b->sc_on;
+                if (sub_sc_on) {
+                    sub_sc_l = b->sc_l; sub_sc_t = b->sc_t; sub_sc_r = b->sc_r; sub_sc_b = b->sc_b;
+                    C3D_SetScissor(GPU_SCISSOR_NORMAL, sub_sc_l, sub_sc_t, sub_sc_r, sub_sc_b);
+                } else {
+                    C3D_SetScissor(GPU_SCISSOR_DISABLE, 0, 0, 0, 0);
+                }
             }
+            if ((int)b->blend != sub_blend) {
+                sub_blend = (int)b->blend;
+                apply_c3d_blend(sub_blend);
+            }
+            if (b->tev == 2 && b->tex != sub_tex) {
+                C3D_TexBind(0, b->tex);
+                sub_tex = b->tex;
+            }
+            if ((int)b->tev != sub_tev) {
+                sub_tev = (int)b->tev;
+                C3D_SetTexEnv(0, (sub_tev == 2) ? &sTevTextured : &sTevColorOnly);
+            }
+            C3D_DrawArrays(GPU_TRIANGLES, b->start, b->count);
         }
-        if (b->tev == 2 && b->tex != sub_tex) {
-            C3D_TexBind(0, b->tex);
-            sub_tex = b->tex;
-        }
-        if ((int)b->tev != sub_tev) {
-            sub_tev = (int)b->tev;
-            C3D_SetTexEnv(0, (sub_tev == 2) ? &sTevTextured : &sTevColorOnly);
-        }
-        C3D_DrawArrays(GPU_TRIANGLES, b->start, b->count);
     }
 
     C3D_FrameEnd(0);
@@ -1729,11 +1909,6 @@ static void vram_mirror_rect(int vx, int vy, int rw, int rh, bool is_tex, bool i
             }
         }
     }
-
-    if (sFbTexFrames > 0U) {
-        invalidate_vram_rect(x0, y0, x1 - x0, y1 - y0);
-        sVramGen++;
-    }
 }
 
 static int render_ot_packet_one(const u32 *pkt, int len)
@@ -1772,11 +1947,16 @@ static int render_ot_packet_one(const u32 *pkt, int len)
         return 4;
     }
 
+    if (!sFrameFbBufSet && (cmd == 0x02U || (cmd >= 0x20U && cmd <= 0x7FU))) {
+        sFrameFbBuf = (cur_fb_x() >= 320) ? 1 : 0;
+        sFrameFbBufSet = true;
+    }
+
     /* 0x02: Fill Rect (Clear) */
     if (cmd == 0x02U) {
         sStatFill++;
         if (len < 3) return len;
-        if (sVtxCount + 6 > VBO_MAX_VERTS) {
+        if (sVtxCount + 6 > VBO_SCENE_MAX_VERTS) {
             sStatVboDrop++;
             return 3;
         }
@@ -1829,7 +2009,7 @@ static int render_ot_packet_one(const u32 *pkt, int len)
         bool is_raw     = (cmd & 0x01U) != 0;
         int nverts = is_quad ? 4 : 3;
         int out_verts = is_quad ? 6 : 3;
-        if (sVtxCount + out_verts > VBO_MAX_VERTS) {
+        if (sVtxCount + out_verts > VBO_SCENE_MAX_VERTS) {
             sStatVboDrop++;
             return len;
         }
@@ -1900,16 +2080,58 @@ static int render_ot_packet_one(const u32 *pkt, int len)
         float fv[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
 
         if (is_tex) {
-            float inv_tw = 1.0f, inv_th = 1.0f;
-            tex = get_psx_texture(tpage, clut, 0, 0, 256, 256, &inv_tw, &inv_th);
-            if (!tex) {
-                sStatTexDrop++;
-                return idx;
+            int min_pu = pu[0];
+            for (int k = 1; k < nverts; k++) {
+                if ((int)pu[k] < min_pu) min_pu = (int)pu[k];
             }
-            target_tev = 2;
-            for (int k = 0; k < nverts; k++) {
-                fu[k] = (float)pu[k] * inv_tw;
-                fv[k] = 1.0f - ((float)pv[k] * inv_th);
+            if (is_psx_fb_tpage(tpage, min_pu)) {
+                int tpage_x = (tpage & 0x0F) << 6;
+                int tex_buf = (tpage_x >= 320) ? 1 : 0;
+                int cur_buf = (cur_fb_x() >= 320) ? 1 : 0;
+                int buf_base_x = tex_buf ? 320 : 0;
+                tex = (tex_buf == cur_buf) ? FB_TEX_SENTINEL_CUR : FB_TEX_SENTINEL_PREV;
+                target_tev = 3;
+
+                float sx[4], sy[4];
+                for (int k = 0; k < nverts; k++) {
+                    sx[k] = (float)(tpage_x - buf_base_x + (int)pu[k]);
+                    sy[k] = (float)pv[k];
+                }
+                if (is_quad && !is_gouraud && is_semi && tex == FB_TEX_SENTINEL_PREV &&
+                    (max_x - min_x) >= 136.0f) {
+                    float dx01 = px[1] - px[0];
+                    float du01 = (fabsf(dx01) > 1.0f) ? ((sx[1] - sx[0]) / dx01) : 1.0f;
+                    if (min_x <= 12.0f && max_x >= 144.0f && max_x <= 176.0f) {
+                        for (int k = 0; k < nverts; k++) {
+                            if (px[k] <= 12.0f) {
+                                px[k] -= 40.0f;
+                                sx[k] -= 40.0f * du01;
+                            }
+                        }
+                    } else if (min_x >= 144.0f && min_x <= 176.0f && max_x >= 308.0f) {
+                        for (int k = 0; k < nverts; k++) {
+                            if (px[k] >= 308.0f) {
+                                px[k] += 40.0f;
+                                sx[k] += 40.0f * du01;
+                            }
+                        }
+                    }
+                }
+                for (int k = 0; k < nverts; k++) {
+                    fb_screen_to_uv(sx[k], sy[k], &fu[k], &fv[k]);
+                }
+            } else {
+                float inv_tw = 1.0f, inv_th = 1.0f;
+                tex = get_psx_texture(tpage, clut, 0, 0, 256, 256, &inv_tw, &inv_th);
+                if (!tex) {
+                    sStatTexDrop++;
+                    return idx;
+                }
+                target_tev = 2;
+                for (int k = 0; k < nverts; k++) {
+                    fu[k] = (float)pu[k] * inv_tw;
+                    fv[k] = 1.0f - ((float)pv[k] * inv_th);
+                }
             }
         }
 
@@ -1965,7 +2187,7 @@ static int render_ot_packet_one(const u32 *pkt, int len)
             float x1 = (float)sign_ext11(xy1 & 0xFFFFU) + off_x;
             float y1 = (float)sign_ext11(xy1 >> 16) + off_y;
 
-            if (sVtxCount + 6 > VBO_MAX_VERTS) break;
+            if (sVtxCount + 6 > VBO_SCENE_MAX_VERTS) break;
             float dx = x1 - x0;
             float dy = y1 - y0;
             float dlen = sqrtf(dx * dx + dy * dy);
@@ -1993,7 +2215,7 @@ static int render_ot_packet_one(const u32 *pkt, int len)
     /* 0x60..0x7F: Rectangles / Sprites */
     if (cmd >= 0x60U && cmd <= 0x7FU) {
         sStatRect++;
-        if (len < 2 || sVtxCount + 6 > VBO_MAX_VERTS) return len;
+        if (len < 2 || sVtxCount + 6 > VBO_SCENE_MAX_VERTS) return len;
         int sz_code = (cmd >> 3) & 3;
         bool is_tex  = (cmd & 0x04U) != 0;
         bool is_semi = (cmd & 0x02U) != 0;
@@ -2038,39 +2260,76 @@ static int render_ot_packet_one(const u32 *pkt, int len)
         if ((sDrawOffX == 0 || sDrawOffX == 320) && sDrawOffY == 0) {
             int vx = sDrawOffX + sign_ext11(xy & 0xFFFFU);
             int vy = sDrawOffY + sign_ext11(xy >> 16);
-            if (vy >= 196 || sFbTexFrames > 0U) {
+            if (vy >= 196) {
                 vram_mirror_rect(vx, vy, (int)rw, (int)rh, is_tex, is_raw, w0, sDrawTpage, clut, u0, v0);
             }
         }
 
         if (is_tex) {
-            float inv_tw = 1.0f, inv_th = 1.0f;
-            C3D_Tex *tex = NULL;
-            float u_left, u_right, v_top, v_bot;
-            if ((rw >= 64U && rh >= 64U) &&
-                (u32)u0 + (u32)rw <= 256U && (u32)v0 + (u32)rh <= 256U) {
-                tex = get_psx_texture(sDrawTpage, clut, 0, 0, 256, 256, &inv_tw, &inv_th);
-                u_left  = (float)u0 * inv_tw;
-                u_right = (float)(u0 + rw) * inv_tw;
-                v_top   = 1.0f - ((float)v0 * inv_th);
-                v_bot   = 1.0f - ((float)(v0 + rh) * inv_th);
+            if (is_psx_fb_tpage(sDrawTpage, (int)u0)) {
+                int tpage_x = (sDrawTpage & 0x0F) << 6;
+                int tex_buf = (tpage_x >= 320) ? 1 : 0;
+                int cur_buf = (cur_fb_x() >= 320) ? 1 : 0;
+                int buf_base_x = tex_buf ? 320 : 0;
+                C3D_Tex *tex = (tex_buf == cur_buf) ? FB_TEX_SENTINEL_CUR : FB_TEX_SENTINEL_PREV;
+
+                float sx0 = (float)(tpage_x - buf_base_x + (int)u0);
+                float sx1 = sx0 + (float)rw;
+                float sy0 = (float)v0;
+                float sy1 = sy0 + (float)rh;
+                if (rw == 160U) {
+                    if (sx0 == 0.0f && fabsf(x0 - 0.0f) <= 8.0f) {
+                        x0 -= 40.0f;
+                        sx0 -= 40.0f;
+                    } else if (sx0 == 160.0f && fabsf(x0 - 160.0f) <= 8.0f) {
+                        x1 += 40.0f;
+                        sx1 += 40.0f;
+                    }
+                }
+                float u00, v00, u10, v10, u11, v11, u01, v01;
+                fb_screen_to_uv(sx0, sy0, &u00, &v00);
+                fb_screen_to_uv(sx1, sy0, &u10, &v10);
+                fb_screen_to_uv(sx1, sy1, &u11, &v11);
+                fb_screen_to_uv(sx0, sy1, &u01, &v01);
+
+                int start = sVtxCount;
+                GfxVtx *v = vbo + start;
+                emit_vbo_vtx_rgba(&v[0], x0, y0, rgba, u00, v00);
+                emit_vbo_vtx_rgba(&v[1], x1, y0, rgba, u10, v10);
+                emit_vbo_vtx_rgba(&v[2], x1, y1, rgba, u11, v11);
+                emit_vbo_vtx_rgba(&v[3], x0, y0, rgba, u00, v00);
+                emit_vbo_vtx_rgba(&v[4], x1, y1, rgba, u11, v11);
+                emit_vbo_vtx_rgba(&v[5], x0, y1, rgba, u01, v01);
+                record_batch(start, 6, blend_mode, 3, tex);
             } else {
-                tex = get_psx_texture(sDrawTpage, clut, u0, v0, rw, rh, &inv_tw, &inv_th);
-                u_left  = 0.0f;
-                u_right = (float)rw * inv_tw;
-                v_top   = 1.0f;
-                v_bot   = 1.0f - ((float)rh * inv_th);
+                float inv_tw = 1.0f, inv_th = 1.0f;
+                C3D_Tex *tex = NULL;
+                float u_left, u_right, v_top, v_bot;
+                if ((rw >= 64U && rh >= 64U) &&
+                    (u32)u0 + (u32)rw <= 256U && (u32)v0 + (u32)rh <= 256U) {
+                    tex = get_psx_texture(sDrawTpage, clut, 0, 0, 256, 256, &inv_tw, &inv_th);
+                    u_left  = (float)u0 * inv_tw;
+                    u_right = (float)(u0 + rw) * inv_tw;
+                    v_top   = 1.0f - ((float)v0 * inv_th);
+                    v_bot   = 1.0f - ((float)(v0 + rh) * inv_th);
+                } else {
+                    tex = get_psx_texture(sDrawTpage, clut, u0, v0, rw, rh, &inv_tw, &inv_th);
+                    u_left  = 0.0f;
+                    u_right = (float)rw * inv_tw;
+                    v_top   = 1.0f;
+                    v_bot   = 1.0f - ((float)rh * inv_th);
+                }
+                if (!tex) return idx;
+                int start = sVtxCount;
+                GfxVtx *v = vbo + start;
+                emit_vbo_vtx_rgba(&v[0], x0, y0, rgba, u_left,  v_top);
+                emit_vbo_vtx_rgba(&v[1], x1, y0, rgba, u_right, v_top);
+                emit_vbo_vtx_rgba(&v[2], x1, y1, rgba, u_right, v_bot);
+                emit_vbo_vtx_rgba(&v[3], x0, y0, rgba, u_left,  v_top);
+                emit_vbo_vtx_rgba(&v[4], x1, y1, rgba, u_right, v_bot);
+                emit_vbo_vtx_rgba(&v[5], x0, y1, rgba, u_left,  v_bot);
+                record_batch(start, 6, blend_mode, 2, tex);
             }
-            if (!tex) return idx;
-            int start = sVtxCount;
-            GfxVtx *v = vbo + start;
-            emit_vbo_vtx_rgba(&v[0], x0, y0, rgba, u_left,  v_top);
-            emit_vbo_vtx_rgba(&v[1], x1, y0, rgba, u_right, v_top);
-            emit_vbo_vtx_rgba(&v[2], x1, y1, rgba, u_right, v_bot);
-            emit_vbo_vtx_rgba(&v[3], x0, y0, rgba, u_left,  v_top);
-            emit_vbo_vtx_rgba(&v[4], x1, y1, rgba, u_right, v_bot);
-            emit_vbo_vtx_rgba(&v[5], x0, y1, rgba, u_left,  v_bot);
-            record_batch(start, 6, blend_mode, 2, tex);
         } else {
             if (sDispW == 320 && x0 <= 4.0f && x1 >= 316.0f) {
                 x0 = fminf(x0, -40.0f);
