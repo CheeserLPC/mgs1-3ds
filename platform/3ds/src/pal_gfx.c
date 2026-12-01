@@ -2308,6 +2308,30 @@ static int render_ot_packet_one(const u32 *pkt, int len)
                     py[k] = off_y + (py[k] - off_y) * 1.10f;
                 }
             }
+        } else if (!is_tex && !is_gouraud && !is_semi && (rgba[0] & 0x00FFFFFFU) == 0U &&
+                   sDispW == 320 && off_x == 0.0f && off_y == 0.0f &&
+                   min_x >= -8.5f && max_x <= 328.5f) {
+            /* Expand 2D pure-black scope mask polygons (e.g. PSG1 sight) to 5:3 edges */
+            if (min_x <= 8.5f && max_x > 8.5f) {
+                for (int k = 0; k < nverts; k++) {
+                    if (px[k] <= 8.5f) px[k] = fminf(px[k], -40.0f);
+                }
+            }
+            if (max_x >= 311.5f && min_x < 311.5f) {
+                for (int k = 0; k < nverts; k++) {
+                    if (px[k] >= 311.5f) px[k] = fmaxf(px[k], 360.0f);
+                }
+            }
+            if (min_y <= 16.5f && max_y >= 40.0f) {
+                for (int k = 0; k < nverts; k++) {
+                    if (py[k] <= 16.5f) py[k] = sProjTop;
+                }
+            }
+            if (max_y >= 216.0f && min_y <= 200.0f) {
+                for (int k = 0; k < nverts; k++) {
+                    if (py[k] >= 216.0f) py[k] = sProjBottom;
+                }
+            }
         }
 
         int start = sVtxCount;

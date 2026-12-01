@@ -257,8 +257,6 @@ int __wrap_main(int argc, char **argv)
     int boot_disc = pal_select_boot_disc();
     ps1_cd_set_boot_disc(boot_disc);
 
-    printf("Metal Gear Solid - New 3DS Port\n");
-    printf("CPU speedup enabled (804 MHz)\n");
     printf("Booting Disc %d...\n", boot_disc);
     pal_bottom_draw_port_button(pal_pad_get_active_port());
     gfxFlushBuffers();
