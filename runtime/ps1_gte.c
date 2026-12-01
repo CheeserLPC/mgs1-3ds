@@ -221,39 +221,55 @@ static void gte_get_tr(Ps1Cpu *cpu, int tx, s32 tr[3]) {
     tr[2] = (s32)cpu->cop2_c[base + 2];
 }
 
-static void gte_cmd_mvmva(Ps1Cpu *cpu, int mx, int vx, int tx, int shift, int lm) {
-    s16 m[3][3];
+static void gte_cmd_mvmva_loaded(Ps1Cpu *cpu, const s16 m[3][3], int vx, const s32 tr[3], int shift, int lm) {
     s16 v[3];
-    s32 tr[3];
-    gte_get_mat(cpu, mx, m);
     gte_get_vec(cpu, vx, v);
-    gte_get_tr(cpu, tx, tr);
 
     for (int i = 0; i < 3; i++) {
-        s64 acc = (s64)tr[i] << 12;
-        acc = gte_check_mac44(cpu, i, acc + (s64)m[i][0] * v[0]);
-        acc = gte_check_mac44(cpu, i, acc + (s64)m[i][1] * v[1]);
-        acc = gte_check_mac44(cpu, i, acc + (s64)m[i][2] * v[2]);
+        s64 acc;
+        if ((u32)(tr[i] + 0x40000000) < 0x80000000u) {
+            acc = ((s64)tr[i] << 12) +
+                  (s64)((s32)m[i][0] * v[0]) +
+                  (s64)((s32)m[i][1] * v[1]) +
+                  (s64)((s32)m[i][2] * v[2]);
+        } else {
+            acc = (s64)tr[i] << 12;
+            acc = gte_check_mac44(cpu, i, acc + (s64)m[i][0] * v[0]);
+            acc = gte_check_mac44(cpu, i, acc + (s64)m[i][1] * v[1]);
+            acc = gte_check_mac44(cpu, i, acc + (s64)m[i][2] * v[2]);
+        }
         s64 shifted = acc >> shift;
         cpu->cop2_d[GTE_MAC1 + i] = (u32)(s32)shifted;
         gte_sat_ir123(cpu, i, shifted, lm);
     }
 }
 
-static void gte_cmd_rtp(Ps1Cpu *cpu, int v_idx, int shift, int lm, int calc_dpq) {
+static void gte_cmd_mvmva(Ps1Cpu *cpu, int mx, int vx, int tx, int shift, int lm) {
     s16 m[3][3];
-    s16 v[3];
     s32 tr[3];
-    gte_get_mat(cpu, 0, m);
+    gte_get_mat(cpu, mx, m);
+    gte_get_tr(cpu, tx, tr);
+    gte_cmd_mvmva_loaded(cpu, m, vx, tr, shift, lm);
+}
+
+static void gte_cmd_rtp_loaded(Ps1Cpu *cpu, const s16 m[3][3], const s32 tr[3], int v_idx, int shift, int lm, int calc_dpq) {
+    s16 v[3];
     gte_get_vec(cpu, v_idx, v);
-    gte_get_tr(cpu, 0, tr);
 
     s64 mac_z = 0;
     for (int i = 0; i < 3; i++) {
-        s64 acc = (s64)tr[i] << 12;
-        acc = gte_check_mac44(cpu, i, acc + (s64)m[i][0] * v[0]);
-        acc = gte_check_mac44(cpu, i, acc + (s64)m[i][1] * v[1]);
-        acc = gte_check_mac44(cpu, i, acc + (s64)m[i][2] * v[2]);
+        s64 acc;
+        if ((u32)(tr[i] + 0x40000000) < 0x80000000u) {
+            acc = ((s64)tr[i] << 12) +
+                  (s64)((s32)m[i][0] * v[0]) +
+                  (s64)((s32)m[i][1] * v[1]) +
+                  (s64)((s32)m[i][2] * v[2]);
+        } else {
+            acc = (s64)tr[i] << 12;
+            acc = gte_check_mac44(cpu, i, acc + (s64)m[i][0] * v[0]);
+            acc = gte_check_mac44(cpu, i, acc + (s64)m[i][1] * v[1]);
+            acc = gte_check_mac44(cpu, i, acc + (s64)m[i][2] * v[2]);
+        }
         s64 shifted = acc >> shift;
         cpu->cop2_d[GTE_MAC1 + i] = (u32)(s32)shifted;
         if (i < 2) {
@@ -290,9 +306,11 @@ static void gte_cmd_rtp(Ps1Cpu *cpu, int v_idx, int shift, int lm, int calc_dpq)
     }
 }
 
-static void gte_cmd_ncs_single(Ps1Cpu *cpu, int v_idx, int shift, int lm, int with_color, int with_dpq) {
-    gte_cmd_mvmva(cpu, 1, v_idx, 3, shift, lm); /* L * V */
-    gte_cmd_mvmva(cpu, 2, 3, 1, shift, lm);     /* BK + LC * IR */
+static void gte_cmd_ncs_loaded(Ps1Cpu *cpu, const s16 l_mat[3][3], const s16 lc_mat[3][3], const s32 bk_tr[3],
+                               int v_idx, int shift, int lm, int with_color, int with_dpq) {
+    static const s32 zero_tr[3] = { 0, 0, 0 };
+    gte_cmd_mvmva_loaded(cpu, l_mat, v_idx, zero_tr, shift, lm); /* L * V */
+    gte_cmd_mvmva_loaded(cpu, lc_mat, 3, bk_tr, shift, lm);      /* BK + LC * IR */
 
     u8 r_in = (u8)(cpu->cop2_d[GTE_RGBC] & 0xFFu);
     u8 g_in = (u8)((cpu->cop2_d[GTE_RGBC] >> 8) & 0xFFu);
@@ -331,24 +349,26 @@ static void gte_cmd_ncs_single(Ps1Cpu *cpu, int v_idx, int shift, int lm, int wi
     gte_push_rgb(cpu, out_c[0], out_c[1], out_c[2], code);
 }
 
-u32 ps1_gte_mfc2(Ps1Cpu *cpu, u32 reg) {
-    reg &= 31u;
-    if (reg == GTE_SXYP) {
-        return cpu->cop2_d[GTE_SXY2];
-    }
-    if (reg == GTE_IRGB || reg == GTE_ORGB) {
-        u32 r = (u32)((s16)cpu->cop2_d[GTE_IR1] >> 7);
-        u32 g = (u32)((s16)cpu->cop2_d[GTE_IR2] >> 7);
-        u32 b = (u32)((s16)cpu->cop2_d[GTE_IR3] >> 7);
-        if ((s32)r < 0) r = 0; else if (r > 31u) r = 31u;
-        if ((s32)g < 0) g = 0; else if (g > 31u) g = 31u;
-        if ((s32)b < 0) b = 0; else if (b > 31u) b = 31u;
-        return r | (g << 5) | (b << 10);
-    }
-    return cpu->cop2_d[reg];
+static void gte_cmd_ncs_single(Ps1Cpu *cpu, int v_idx, int shift, int lm, int with_color, int with_dpq) {
+    s16 l_mat[3][3], lc_mat[3][3];
+    s32 bk_tr[3];
+    gte_get_mat(cpu, 1, l_mat);
+    gte_get_mat(cpu, 2, lc_mat);
+    gte_get_tr(cpu, 1, bk_tr);
+    gte_cmd_ncs_loaded(cpu, l_mat, lc_mat, bk_tr, v_idx, shift, lm, with_color, with_dpq);
 }
 
-void ps1_gte_mtc2(Ps1Cpu *cpu, u32 reg, u32 val) {
+u32 ps1_gte_mfc2_irgb(const Ps1Cpu *cpu) {
+    u32 r = (u32)((s16)cpu->cop2_d[GTE_IR1] >> 7);
+    u32 g = (u32)((s16)cpu->cop2_d[GTE_IR2] >> 7);
+    u32 b = (u32)((s16)cpu->cop2_d[GTE_IR3] >> 7);
+    if ((s32)r < 0) r = 0; else if (r > 31u) r = 31u;
+    if ((s32)g < 0) g = 0; else if (g > 31u) g = 31u;
+    if ((s32)b < 0) b = 0; else if (b > 31u) b = 31u;
+    return r | (g << 5) | (b << 10);
+}
+
+void ps1_gte_mtc2_special(Ps1Cpu *cpu, u32 reg, u32 val) {
     reg &= 31u;
     switch (reg) {
     case GTE_SXYP:
@@ -379,20 +399,6 @@ void ps1_gte_mtc2(Ps1Cpu *cpu, u32 reg, u32 val) {
     }
 }
 
-u32 ps1_gte_cfc2(Ps1Cpu *cpu, u32 reg) {
-    return cpu->cop2_c[reg & 31u];
-}
-
-void ps1_gte_ctc2(Ps1Cpu *cpu, u32 reg, u32 val) {
-    reg &= 31u;
-    if (reg == GTE_FLAG) {
-        cpu->cop2_c[GTE_FLAG] = val & 0x7FFFF000u;
-        gte_update_flag_summary(cpu);
-        return;
-    }
-    cpu->cop2_c[reg] = val;
-}
-
 void ps1_gte_exec(Ps1Cpu *cpu, u32 op) {
     int shift = (op & (1u << 19)) ? 12 : 0;
     int mx    = (int)((op >> 17) & 3u);
@@ -404,14 +410,24 @@ void ps1_gte_exec(Ps1Cpu *cpu, u32 op) {
     cpu->cop2_c[GTE_FLAG] = 0;
 
     switch (funct) {
-    case 0x01: /* RTPS */
-        gte_cmd_rtp(cpu, 0, shift, lm, 1);
+    case 0x01: { /* RTPS */
+        s16 m[3][3];
+        s32 tr[3];
+        gte_get_mat(cpu, 0, m);
+        gte_get_tr(cpu, 0, tr);
+        gte_cmd_rtp_loaded(cpu, m, tr, 0, shift, lm, 1);
         break;
-    case 0x30: /* RTPT */
-        gte_cmd_rtp(cpu, 0, shift, lm, 0);
-        gte_cmd_rtp(cpu, 1, shift, lm, 0);
-        gte_cmd_rtp(cpu, 2, shift, lm, 1);
+    }
+    case 0x30: { /* RTPT */
+        s16 m[3][3];
+        s32 tr[3];
+        gte_get_mat(cpu, 0, m);
+        gte_get_tr(cpu, 0, tr);
+        gte_cmd_rtp_loaded(cpu, m, tr, 0, shift, lm, 0);
+        gte_cmd_rtp_loaded(cpu, m, tr, 1, shift, lm, 0);
+        gte_cmd_rtp_loaded(cpu, m, tr, 2, shift, lm, 1);
         break;
+    }
     case 0x06: { /* NCLIP */
         s16 x0 = lo16s(cpu->cop2_d[GTE_SXY0]), y0 = hi16s(cpu->cop2_d[GTE_SXY0]);
         s16 x1 = lo16s(cpu->cop2_d[GTE_SXY1]), y1 = hi16s(cpu->cop2_d[GTE_SXY1]);
@@ -488,11 +504,17 @@ void ps1_gte_exec(Ps1Cpu *cpu, u32 op) {
     case 0x13: /* NCDS */
         gte_cmd_ncs_single(cpu, 0, shift, lm, 1, 1);
         break;
-    case 0x16: /* NCDT */
-        gte_cmd_ncs_single(cpu, 0, shift, lm, 1, 1);
-        gte_cmd_ncs_single(cpu, 1, shift, lm, 1, 1);
-        gte_cmd_ncs_single(cpu, 2, shift, lm, 1, 1);
+    case 0x16: { /* NCDT */
+        s16 l_mat[3][3], lc_mat[3][3];
+        s32 bk_tr[3];
+        gte_get_mat(cpu, 1, l_mat);
+        gte_get_mat(cpu, 2, lc_mat);
+        gte_get_tr(cpu, 1, bk_tr);
+        gte_cmd_ncs_loaded(cpu, l_mat, lc_mat, bk_tr, 0, shift, lm, 1, 1);
+        gte_cmd_ncs_loaded(cpu, l_mat, lc_mat, bk_tr, 1, shift, lm, 1, 1);
+        gte_cmd_ncs_loaded(cpu, l_mat, lc_mat, bk_tr, 2, shift, lm, 1, 1);
         break;
+    }
     case 0x14: { /* CDP */
         gte_cmd_mvmva(cpu, 2, 3, 1, shift, lm);
         u8 code = (u8)(cpu->cop2_d[GTE_RGBC] >> 24);
@@ -517,11 +539,17 @@ void ps1_gte_exec(Ps1Cpu *cpu, u32 op) {
     case 0x1B: /* NCCS */
         gte_cmd_ncs_single(cpu, 0, shift, lm, 1, 0);
         break;
-    case 0x3F: /* NCCT */
-        gte_cmd_ncs_single(cpu, 0, shift, lm, 1, 0);
-        gte_cmd_ncs_single(cpu, 1, shift, lm, 1, 0);
-        gte_cmd_ncs_single(cpu, 2, shift, lm, 1, 0);
+    case 0x3F: { /* NCCT */
+        s16 l_mat[3][3], lc_mat[3][3];
+        s32 bk_tr[3];
+        gte_get_mat(cpu, 1, l_mat);
+        gte_get_mat(cpu, 2, lc_mat);
+        gte_get_tr(cpu, 1, bk_tr);
+        gte_cmd_ncs_loaded(cpu, l_mat, lc_mat, bk_tr, 0, shift, lm, 1, 0);
+        gte_cmd_ncs_loaded(cpu, l_mat, lc_mat, bk_tr, 1, shift, lm, 1, 0);
+        gte_cmd_ncs_loaded(cpu, l_mat, lc_mat, bk_tr, 2, shift, lm, 1, 0);
         break;
+    }
     case 0x1C: { /* CC */
         gte_cmd_mvmva(cpu, 2, 3, 1, shift, lm);
         u8 code = (u8)(cpu->cop2_d[GTE_RGBC] >> 24);
@@ -541,11 +569,17 @@ void ps1_gte_exec(Ps1Cpu *cpu, u32 op) {
     case 0x1E: /* NCS */
         gte_cmd_ncs_single(cpu, 0, shift, lm, 0, 0);
         break;
-    case 0x20: /* NCT */
-        gte_cmd_ncs_single(cpu, 0, shift, lm, 0, 0);
-        gte_cmd_ncs_single(cpu, 1, shift, lm, 0, 0);
-        gte_cmd_ncs_single(cpu, 2, shift, lm, 0, 0);
+    case 0x20: { /* NCT */
+        s16 l_mat[3][3], lc_mat[3][3];
+        s32 bk_tr[3];
+        gte_get_mat(cpu, 1, l_mat);
+        gte_get_mat(cpu, 2, lc_mat);
+        gte_get_tr(cpu, 1, bk_tr);
+        gte_cmd_ncs_loaded(cpu, l_mat, lc_mat, bk_tr, 0, shift, lm, 0, 0);
+        gte_cmd_ncs_loaded(cpu, l_mat, lc_mat, bk_tr, 1, shift, lm, 0, 0);
+        gte_cmd_ncs_loaded(cpu, l_mat, lc_mat, bk_tr, 2, shift, lm, 0, 0);
         break;
+    }
     case 0x28: { /* SQR */
         for (int i = 0; i < 3; i++) {
             s16 v = (s16)cpu->cop2_d[GTE_IR1 + i];

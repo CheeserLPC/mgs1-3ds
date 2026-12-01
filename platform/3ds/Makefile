@@ -1,21 +1,14 @@
-ifeq ($(OS),Windows_NT)
-  DEVKITPRO ?= C:/devkitPro
-  EXE_EXT   := .exe
-else
-  DEVKITPRO ?= /opt/devkitpro
-  EXE_EXT   :=
-endif
-
+DEVKITPRO   := C:/devkitPro
 DEVKITARM   := $(DEVKITPRO)/devkitARM
 LIBCTRU     := $(DEVKITPRO)/libctru
 TOOLS_BIN   := $(DEVKITPRO)/tools/bin
 
-CC          := $(DEVKITARM)/bin/arm-none-eabi-gcc$(EXE_EXT)
-CXX         := $(DEVKITARM)/bin/arm-none-eabi-g++$(EXE_EXT)
-AS          := $(DEVKITARM)/bin/arm-none-eabi-gcc$(EXE_EXT)
-3DSXTOOL    := $(TOOLS_BIN)/3dsxtool$(EXE_EXT)
-PICASSO     := $(TOOLS_BIN)/picasso$(EXE_EXT)
-BIN2S       := $(TOOLS_BIN)/bin2s$(EXE_EXT)
+CC          := $(DEVKITARM)/bin/arm-none-eabi-gcc.exe
+CXX         := $(DEVKITARM)/bin/arm-none-eabi-g++.exe
+AS          := $(DEVKITARM)/bin/arm-none-eabi-gcc.exe
+3DSXTOOL    := $(TOOLS_BIN)/3dsxtool.exe
+PICASSO     := $(TOOLS_BIN)/picasso.exe
+BIN2S       := $(TOOLS_BIN)/bin2s.exe
 
 ROOT        := ../..
 BUILD_DIR   := $(ROOT)/build-3ds
@@ -25,7 +18,7 @@ ARCH        := -march=armv6k -mtune=mpcore -mfpu=vfp -mfloat-abi=hard
 COMMON_DEF  := -D__3DS__ -DNEW3DS
 INCLUDES    := -Iinclude -I$(ROOT)/runtime -I$(ROOT)/src/recomp -I$(ROOT)/src/recomp/overlays -I$(LIBCTRU)/include
 
-CFLAGS_BASE := $(ARCH) $(COMMON_DEF) -g -O2 -ffunction-sections -fdata-sections $(INCLUDES)
+CFLAGS_BASE := $(ARCH) $(COMMON_DEF) -g -O2 -ffunction-sections -fdata-sections -MMD -MP $(INCLUDES)
 CFLAGS_GAME := $(CFLAGS_BASE) -std=gnu11 -Wno-unused-variable -Wno-unused-but-set-variable -Wno-unused-label -fno-strict-aliasing
 CFLAGS_PAL  := $(filter-out -O2,$(CFLAGS_BASE)) -O3 -std=gnu11 -Wall -Wextra
 
@@ -45,6 +38,7 @@ SHADER_OBJ   := $(OBJ_DIR)/gen/vshader_shbin.o
 EXE_OBJ      := $(OBJ_DIR)/gen/slpm_exe.o
 
 ALL_OBJS     := $(RUNTIME_OBJS) $(RECOMP_OBJS) $(OVL_OBJS) $(PAL_OBJS) $(SHADER_OBJ) $(EXE_OBJ)
+DEPS         := $(RUNTIME_OBJS:.o=.d) $(RECOMP_OBJS:.o=.d) $(OVL_OBJS:.o=.d) $(PAL_OBJS:.o=.d)
 
 TARGET_ELF   := $(BUILD_DIR)/mgs1.elf
 TARGET_3DSX  := $(BUILD_DIR)/mgs1.3dsx
@@ -67,11 +61,11 @@ $(OBJ_DIR)/runtime/%.o: $(ROOT)/runtime/%.c
 
 $(OBJ_DIR)/recomp/%.o: $(ROOT)/src/recomp/%.c
 	@mkdir -p $(dir $@)
-	$(CC) $(CFLAGS_GAME) -c $< -o $@
+	$(CC) $(filter-out -O2,$(CFLAGS_GAME)) -O3 -DPS1_INLINE_MEM -c $< -o $@
 
 $(OBJ_DIR)/overlays/%.o: $(ROOT)/src/recomp/overlays/%.c
 	@mkdir -p $(dir $@)
-	$(CC) $(CFLAGS_GAME) -c $< -o $@
+	$(CC) $(filter-out -O2,$(CFLAGS_GAME)) -O3 -c $< -o $@
 
 $(OBJ_DIR)/pal/%.o: src/%.c
 	@mkdir -p $(dir $@)
@@ -90,3 +84,5 @@ $(EXE_OBJ): $(ROOT)/assets/disc1/SLPM_862.47
 
 clean:
 	rm -rf $(BUILD_DIR)
+
+-include $(DEPS)

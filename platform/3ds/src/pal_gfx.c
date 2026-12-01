@@ -208,16 +208,14 @@ static const u8 kRowBase32[8] = { 0, 1, 4, 5, 16, 17, 20, 21 };
 typedef struct {
     bool    used;
     bool    dirty;
-    bool    has_clut;
     bool    all_zero;
     bool    zero_tiles_valid;
     u16     tpage;
-    u16     clut;
+    u64     pal_hash;
     u8      u0, v0;
     u16     w, h;
     u16     tex_w, tex_h;
     u16     px0, py0, px1, py1;
-    u16     cx0, cy0, cx1, cy1;
     s16     hash_next;
     u32     vram_gen;
     u32     last_used;
@@ -233,7 +231,18 @@ static int sActiveSlotCount = 0;
 static s16 sTexHash[TEX_HASH_SIZE];
 static bool sTexHashInit = false;
 static u32 sFrameCounter = 1;
-static bool sHaveFbTex = false;
+static u32 sFbTexFrames = 0;
+
+static u32      sMruVramGen = 0;
+static u16      sMruTpage = 0, sMruClut = 0, sMruW = 0, sMruH = 0;
+static u8       sMruU0 = 0, sMruV0 = 0;
+static int      sMruSlot = -1;
+static C3D_Tex *sMruTex = NULL;
+static float    sMruInvTw = 1.0f, sMruInvTh = 1.0f;
+
+static bool sScissorDirty = true;
+static bool sCachedScOn = false;
+static u16  sCachedScL = 0, sCachedScT = 0, sCachedScR = 0, sCachedScB = 0;
 
 static void ensure_tex_hash(void)
 {
@@ -247,9 +256,10 @@ static void ensure_tex_hash(void)
     }
 }
 
-static inline u32 tex_hash_key(u16 tpage, u16 clut, u8 u0, u8 v0, u16 w, u16 h)
+static inline u32 tex_hash_key(u16 tpage, u64 pal_hash, u8 u0, u8 v0, u16 w, u16 h)
 {
-    u32 k = ((u32)tpage << 16) | (u32)clut;
+    u32 ph = (u32)(pal_hash ^ (pal_hash >> 32));
+    u32 k = ((u32)tpage << 16) ^ ph;
     k ^= ((u32)u0 << 24) | ((u32)v0 << 16) | ((u32)w << 8) | (u32)h;
     k *= 0x9E3779B1U;
     return (k >> 22) & (TEX_HASH_SIZE - 1);
@@ -258,7 +268,7 @@ static inline u32 tex_hash_key(u16 tpage, u16 clut, u8 u0, u8 v0, u16 w, u16 h)
 static void tex_hash_remove(int slot)
 {
     TexCacheEntry *e = &sTexCache[slot];
-    u32 hkey = tex_hash_key(e->tpage, e->clut, e->u0, e->v0, e->w, e->h);
+    u32 hkey = tex_hash_key(e->tpage, e->pal_hash, e->u0, e->v0, e->w, e->h);
     s16 *pp = &sTexHash[hkey];
     while (*pp >= 0) {
         if (*pp == slot) {
@@ -282,16 +292,12 @@ static void invalidate_vram_rect_ex(int x, int y, int w, int h, bool is_zero_cle
     for (int idx = 0; idx < sActiveSlotCount; idx++) {
         TexCacheEntry *e = &sTexCache[sActiveSlots[idx]];
         if (!e->used || e->dirty) continue;
-        if (is_zero_clear && e->all_zero && !e->has_clut) continue;
-        if (wraps || e->px1 >= 1024 || e->py1 >= 512 || (e->has_clut && e->cx1 >= 1024)) {
+        if (is_zero_clear && e->all_zero && e->pal_hash == 0ULL) continue;
+        if (wraps || e->px1 >= 1024 || e->py1 >= 512) {
             e->dirty = true;
             continue;
         }
         if (rx0 <= e->px1 && rx1 >= e->px0 && ry0 <= e->py1 && ry1 >= e->py0) {
-            e->dirty = true;
-            continue;
-        }
-        if (e->has_clut && rx0 <= e->cx1 && rx1 >= e->cx0 && ry0 <= e->cy1 && ry1 >= e->cy0) {
             e->dirty = true;
         }
     }
@@ -313,6 +319,7 @@ static void apply_disp_projection(u16 w, u16 h, u16 vis_h)
     sProjRight  = right;
     sProjTop    = top;
     sProjBottom = bottom;
+    sScissorDirty = true;
     Mtx_OrthoTilt(&sOrthoProj, left, right, bottom, top, -1.0f, 1.0f, true);
 }
 
@@ -387,19 +394,94 @@ static C3D_Tex *get_psx_texture(u16 tpage, u16 clut, u8 u0, u8 v0, u16 w, u16 h,
 
     int tp = (tpage >> 7) & 3;
     if (tp == 2 && ((tpage & 0x0F) << 6) < 640 && (((tpage >> 4) & 1) << 8) == 0) {
-        sHaveFbTex = true;
+        sFbTexFrames = 4U;
     }
     u16 effective_clut = (tp >= 2) ? 0 : clut;
-    u32 hkey = tex_hash_key(tpage, effective_clut, u0, v0, w, h);
+
+    if (sMruTex != NULL && sMruVramGen == sVramGen &&
+        sMruTpage == tpage && sMruClut == effective_clut &&
+        sMruU0 == u0 && sMruV0 == v0 && sMruW == w && sMruH == h) {
+        sTexCache[sMruSlot].last_used = sFrameCounter;
+        *out_inv_tw = sMruInvTw;
+        *out_inv_th = sMruInvTh;
+        return sMruTex;
+    }
+
+    int tpage_x = (tpage & 0x0F) << 6;
+    int tpage_y = ((tpage >> 4) & 1) << 8;
+    int clut_x = (effective_clut & 0x3F) << 4;
+    int clut_y = (effective_clut >> 6) & 0x1FF;
+
+    u16 pal[256];
+    u64 pal_hash = 0ULL;
+    if (tp == 0) {
+        const u16 *cptr = &sVram[((size_t)clut_y << 10) + clut_x];
+        u32 h1 = 0x811C9DC5U;
+        u32 h2 = 0x9E3779B9U;
+        for (int i = 0; i < 16; i += 2) {
+            u16 c0 = psx16_to_5551(cptr[i]);
+            u16 c1 = psx16_to_5551(cptr[i + 1]);
+            pal[i]     = c0;
+            pal[i + 1] = c1;
+            u32 p = (u32)c0 | ((u32)c1 << 16);
+            h1 = (h1 ^ p) * 0x01000193U;
+            h2 = (h2 + p) * 0x85EBCA6BU;
+            h2 ^= h2 >> 13;
+        }
+        pal_hash = ((u64)h1 << 32) | (u64)h2;
+        if (pal_hash == 0ULL) pal_hash = 1ULL;
+    } else if (tp == 1) {
+        u32 h1 = 0x811C9DC5U;
+        u32 h2 = 0x9E3779B9U;
+        if (clut_x + 256 <= 1024) {
+            const u16 *cptr = &sVram[((size_t)clut_y << 10) + clut_x];
+            for (int i = 0; i < 256; i += 2) {
+                u16 c0 = psx16_to_5551(cptr[i]);
+                u16 c1 = psx16_to_5551(cptr[i + 1]);
+                pal[i]     = c0;
+                pal[i + 1] = c1;
+                u32 p = (u32)c0 | ((u32)c1 << 16);
+                h1 = (h1 ^ p) * 0x01000193U;
+                h2 = (h2 + p) * 0x85EBCA6BU;
+                h2 ^= h2 >> 13;
+            }
+        } else {
+            for (int i = 0; i < 256; i += 2) {
+                u16 c0 = psx16_to_5551(vram_get(clut_x + i, clut_y));
+                u16 c1 = psx16_to_5551(vram_get(clut_x + i + 1, clut_y));
+                pal[i]     = c0;
+                pal[i + 1] = c1;
+                u32 p = (u32)c0 | ((u32)c1 << 16);
+                h1 = (h1 ^ p) * 0x01000193U;
+                h2 = (h2 + p) * 0x85EBCA6BU;
+                h2 ^= h2 >> 13;
+            }
+        }
+        pal_hash = ((u64)h1 << 32) | (u64)h2;
+        if (pal_hash == 0ULL) pal_hash = 1ULL;
+    }
+
+    u32 hkey = tex_hash_key(tpage, pal_hash, u0, v0, w, h);
 
     int match_slot = -1;
     for (s16 idx = sTexHash[hkey]; idx >= 0; idx = sTexCache[idx].hash_next) {
         TexCacheEntry *e = &sTexCache[idx];
         if (e->used &&
-            e->tpage == tpage && e->clut == effective_clut &&
+            e->tpage == tpage && e->pal_hash == pal_hash &&
             e->u0 == u0 && e->v0 == v0 && e->w == w && e->h == h) {
             if (!e->dirty) {
                 e->last_used = sFrameCounter;
+                sMruVramGen = sVramGen;
+                sMruTpage   = tpage;
+                sMruClut    = effective_clut;
+                sMruU0      = u0;
+                sMruV0      = v0;
+                sMruW       = w;
+                sMruH       = h;
+                sMruSlot    = idx;
+                sMruTex     = &e->tex;
+                sMruInvTw   = e->inv_tw;
+                sMruInvTh   = e->inv_th;
                 *out_inv_tw = e->inv_tw;
                 *out_inv_th = e->inv_th;
                 return &e->tex;
@@ -429,6 +511,10 @@ static C3D_Tex *get_psx_texture(u16 tpage, u16 clut, u8 u0, u8 v0, u16 w, u16 h,
                 }
             }
             if (evict < 0) break;
+            if (sMruSlot == evict) {
+                sMruTex = NULL;
+                sMruSlot = -1;
+            }
             tex_hash_remove(evict);
             C3D_TexDelete(&sTexCache[evict].tex);
             sTexCache[evict].used = false;
@@ -452,6 +538,10 @@ static C3D_Tex *get_psx_texture(u16 tpage, u16 clut, u8 u0, u8 v0, u16 w, u16 h,
             return NULL;
         }
         if (sTexCache[slot].used) {
+            if (sMruSlot == slot) {
+                sMruTex = NULL;
+                sMruSlot = -1;
+            }
             tex_hash_remove(slot);
         }
     }
@@ -464,6 +554,10 @@ static C3D_Tex *get_psx_texture(u16 tpage, u16 clut, u8 u0, u8 v0, u16 w, u16 h,
         e->zero_tiles_valid = false;
     }
     if (!e->used || e->tex_w != tw || e->tex_h != th) {
+        if (sMruSlot == slot) {
+            sMruTex = NULL;
+            sMruSlot = -1;
+        }
         if (e->used) {
             C3D_TexDelete(&e->tex);
             e->used = false;
@@ -483,30 +577,6 @@ static C3D_Tex *get_psx_texture(u16 tpage, u16 clut, u8 u0, u8 v0, u16 w, u16 h,
         C3D_TexSetWrap(&e->tex, GPU_CLAMP_TO_EDGE, GPU_CLAMP_TO_EDGE);
         e->inv_tw = 1.0f / (float)tw;
         e->inv_th = 1.0f / (float)th;
-    }
-
-    int tpage_x = (tpage & 0x0F) << 6;
-    int tpage_y = ((tpage >> 4) & 1) << 8;
-    int clut_x = (effective_clut & 0x3F) << 4;
-    int clut_y = (effective_clut >> 6) & 0x1FF;
-
-    u16 pal[256];
-    if (tp == 0) {
-        const u16 *cptr = &sVram[((size_t)clut_y << 10) + clut_x];
-        for (int i = 0; i < 16; i++) {
-            pal[i] = psx16_to_5551(cptr[i]);
-        }
-    } else if (tp == 1) {
-        if (clut_x + 256 <= 1024) {
-            const u16 *cptr = &sVram[((size_t)clut_y << 10) + clut_x];
-            for (int i = 0; i < 256; i++) {
-                pal[i] = psx16_to_5551(cptr[i]);
-            }
-        } else {
-            for (int i = 0; i < 256; i++) {
-                pal[i] = psx16_to_5551(vram_get(clut_x + i, clut_y));
-            }
-        }
     }
 
     u16 *dst = (u16 *)e->tex.data;
@@ -725,7 +795,7 @@ static C3D_Tex *get_psx_texture(u16 tpage, u16 clut, u8 u0, u8 v0, u16 w, u16 h,
     e->all_zero = ((nz32 | nz16) == 0);
     e->zero_tiles_valid = true;
     e->tpage = tpage;
-    e->clut = effective_clut;
+    e->pal_hash = pal_hash;
     e->u0 = u0;
     e->v0 = v0;
     e->w = w;
@@ -735,21 +805,12 @@ static C3D_Tex *get_psx_texture(u16 tpage, u16 clut, u8 u0, u8 v0, u16 w, u16 h,
     if (tp == 0) {
         e->px0 = (u16)(tpage_x + (u0 >> 2));
         e->px1 = (u16)(tpage_x + ((u0 + w - 1) >> 2));
-        e->has_clut = true;
-        e->cx0 = (u16)clut_x;
-        e->cx1 = (u16)(clut_x + 15);
-        e->cy0 = e->cy1 = (u16)clut_y;
     } else if (tp == 1) {
         e->px0 = (u16)(tpage_x + (u0 >> 1));
         e->px1 = (u16)(tpage_x + ((u0 + w - 1) >> 1));
-        e->has_clut = true;
-        e->cx0 = (u16)clut_x;
-        e->cx1 = (u16)(clut_x + 255);
-        e->cy0 = e->cy1 = (u16)clut_y;
     } else {
         e->px0 = (u16)(tpage_x + u0);
         e->px1 = (u16)(tpage_x + u0 + w - 1);
-        e->has_clut = false;
     }
     e->py0 = (u16)(tpage_y + v0);
     e->py1 = (u16)(tpage_y + v0 + h - 1);
@@ -759,6 +820,17 @@ static C3D_Tex *get_psx_texture(u16 tpage, u16 clut, u8 u0, u8 v0, u16 w, u16 h,
         e->hash_next = sTexHash[hkey];
         sTexHash[hkey] = (s16)slot;
     }
+    sMruVramGen = sVramGen;
+    sMruTpage   = tpage;
+    sMruClut    = effective_clut;
+    sMruU0      = u0;
+    sMruV0      = v0;
+    sMruW       = w;
+    sMruH       = h;
+    sMruSlot    = slot;
+    sMruTex     = &e->tex;
+    sMruInvTw   = e->inv_tw;
+    sMruInvTh   = e->inv_th;
     *out_inv_tw = e->inv_tw;
     *out_inv_th = e->inv_th;
     return &e->tex;
@@ -806,6 +878,17 @@ static inline int cur_fb_y(void)
 
 static void compute_cur_scissor(bool *out_on, u16 *out_l, u16 *out_t, u16 *out_r, u16 *out_b)
 {
+    if (!sScissorDirty) {
+        *out_on = sCachedScOn;
+        *out_l = sCachedScL;
+        *out_t = sCachedScT;
+        *out_r = sCachedScR;
+        *out_b = sCachedScB;
+        return;
+    }
+
+    bool sc_on = false;
+    u16 sc_l = 0, sc_t = 0, sc_r = 0, sc_b = 0;
     int fbx = cur_fb_x();
     int fby = cur_fb_y();
     int gx0 = (int)sDrawAreaX0 - fbx;
@@ -815,22 +898,16 @@ static void compute_cur_scissor(bool *out_on, u16 *out_l, u16 *out_t, u16 *out_r
     int aw = gx1 - gx0;
     int ah = gy1 - gy0;
     if (aw <= 0 || ah <= 0) {
-        *out_on = false;
-        *out_l = *out_t = *out_r = *out_b = 0;
-        return;
+        goto done;
     }
     if (sDispW == 320 && gx0 <= 1 && gx1 >= 319) {
         if (gy0 <= 1 && (gy1 >= 223 || gy1 >= (int)sDispVisH - 1)) {
-            *out_on = false;
-            *out_l = *out_t = *out_r = *out_b = 0;
-            return;
+            goto done;
         }
         gx0 = -40;
         gx1 = 360;
     } else if (aw >= (int)sDispW - 2 && ah >= (int)sDispVisH - 2) {
-        *out_on = false;
-        *out_l = *out_t = *out_r = *out_b = 0;
-        return;
+        goto done;
     }
     float span_x = sProjRight - sProjLeft;
     float span_y = sProjBottom - sProjTop;
@@ -843,15 +920,26 @@ static void compute_cur_scissor(bool *out_on, u16 *out_l, u16 *out_t, u16 *out_r
     if (t < 0) t = 0;
     if (b > 400) b = 400;
     if (r <= l || b <= t) {
-        *out_on = false;
-        *out_l = *out_t = *out_r = *out_b = 0;
-        return;
+        goto done;
     }
-    *out_on = true;
-    *out_l = (u16)l;
-    *out_t = (u16)t;
-    *out_r = (u16)r;
-    *out_b = (u16)b;
+    sc_on = true;
+    sc_l = (u16)l;
+    sc_t = (u16)t;
+    sc_r = (u16)r;
+    sc_b = (u16)b;
+
+done:
+    sCachedScOn = sc_on;
+    sCachedScL = sc_l;
+    sCachedScT = sc_t;
+    sCachedScR = sc_r;
+    sCachedScB = sc_b;
+    sScissorDirty = false;
+    *out_on = sc_on;
+    *out_l = sc_l;
+    *out_t = sc_t;
+    *out_r = sc_r;
+    *out_b = sc_b;
 }
 
 static void record_batch(int start, int nverts, int target_blend, int target_tev, C3D_Tex *target_tex)
@@ -971,6 +1059,7 @@ void pal_gfx_begin_frame(void)
     if (sInFrame) return;
     sInFrame = true;
     sFrameCounter++;
+    if (sFbTexFrames > 0U) sFbTexFrames--;
 
     sVboIdx ^= 1;
     sVtxCount   = 0;
@@ -1079,37 +1168,46 @@ void pal_gfx_load_image(u16 x, u16 y, u16 w, u16 h, const u16 *src)
     int iw = (int)w;
     int ih = (int)h;
 
+    int dirty_y0 = iy;
+    int dirty_h  = ih;
+
     if (ix + iw <= 1024 && iy + ih <= 512) {
         size_t row_bytes = (size_t)iw * sizeof(u16);
         u16 *dst = &sVram[((size_t)iy << 10) + ix];
-        if ((iw * ih) <= 64) {
-            bool same = true;
+        int r_first = 0;
+        int r_last = ih - 1;
+        if ((iw * ih) <= 4096) {
+            r_first = -1;
             const u16 *cd = dst;
             const u16 *cs = src;
             for (int j = 0; j < ih; j++) {
                 if (memcmp(cd, cs, row_bytes) != 0) {
-                    same = false;
-                    break;
+                    if (r_first < 0) r_first = j;
+                    r_last = j;
                 }
                 cd += 1024;
                 cs += iw;
             }
-            if (same) return;
+            if (r_first < 0) return;
+            dirty_y0 = iy + r_first;
+            dirty_h  = r_last - r_first + 1;
         }
         if (iw == 16 && ((((uintptr_t)src | (uintptr_t)dst) & 3U) == 0)) {
-            const u32 *s32 = (const u32 *)src;
-            u32 *d32 = (u32 *)dst;
-            for (int j = 0; j < ih; j++) {
+            const u32 *s32 = (const u32 *)src + (size_t)r_first * 8U;
+            u32 *d32 = (u32 *)dst + (size_t)r_first * 512U;
+            for (int j = r_first; j <= r_last; j++) {
                 d32[0] = s32[0]; d32[1] = s32[1]; d32[2] = s32[2]; d32[3] = s32[3];
                 d32[4] = s32[4]; d32[5] = s32[5]; d32[6] = s32[6]; d32[7] = s32[7];
                 d32 += 512;
                 s32 += 8;
             }
         } else {
-            for (int j = 0; j < ih; j++) {
-                memcpy(dst, src, row_bytes);
-                dst += 1024;
-                src += iw;
+            u16 *cd = dst + (size_t)r_first * 1024U;
+            const u16 *cs = src + (size_t)r_first * (size_t)iw;
+            for (int j = r_first; j <= r_last; j++) {
+                memcpy(cd, cs, row_bytes);
+                cd += 1024;
+                cs += iw;
             }
         }
     } else {
@@ -1119,8 +1217,8 @@ void pal_gfx_load_image(u16 x, u16 y, u16 w, u16 h, const u16 *src)
             }
         }
     }
-    mark_vram_blocks_nz(ix, iy, iw, ih);
-    invalidate_vram_rect(ix, iy, iw, ih);
+    mark_vram_blocks_nz(ix, dirty_y0, iw, dirty_h);
+    invalidate_vram_rect(ix, dirty_y0, iw, dirty_h);
     if (iw >= 16 && ih >= 120) {
         if (ix < 320 && ix + iw > 0 && iy < 240 && iy + ih > 0) sDispBufDirty[0] = true;
         if (((ix < 640 && ix + iw > 320 && iy < 240 && iy + ih > 0)) ||
@@ -1452,10 +1550,12 @@ void pal_gfx_gp0(u32 word)
         case 0xE3:
             sDrawAreaX0 = (s16)(word & 0x3FFU);
             sDrawAreaY0 = (s16)((word >> 10) & 0x1FFU);
+            sScissorDirty = true;
             break;
         case 0xE4:
             sDrawAreaX1 = (s16)(word & 0x3FFU);
             sDrawAreaY1 = (s16)((word >> 10) & 0x1FFU);
+            sScissorDirty = true;
             break;
         case 0xE5:
             sDrawOffX = sign_ext11(word & 0x7FFU);
@@ -1515,6 +1615,7 @@ void pal_gfx_gp1(u32 word)
             sHorizRange  = 0;
             sVertRange   = 0;
             sGp0State    = GP0_IDLE;
+            sScissorDirty = true;
             update_disp_projection();
             break;
         case 0x01: /* Reset command buffer */
@@ -1629,8 +1730,9 @@ static void vram_mirror_rect(int vx, int vy, int rw, int rh, bool is_tex, bool i
         }
     }
 
-    if (sHaveFbTex) {
+    if (sFbTexFrames > 0U) {
         invalidate_vram_rect(x0, y0, x1 - x0, y1 - y0);
+        sVramGen++;
     }
 }
 
@@ -1936,7 +2038,7 @@ static int render_ot_packet_one(const u32 *pkt, int len)
         if ((sDrawOffX == 0 || sDrawOffX == 320) && sDrawOffY == 0) {
             int vx = sDrawOffX + sign_ext11(xy & 0xFFFFU);
             int vy = sDrawOffY + sign_ext11(xy >> 16);
-            if (vy >= 196 || sHaveFbTex) {
+            if (vy >= 196 || sFbTexFrames > 0U) {
                 vram_mirror_rect(vx, vy, (int)rw, (int)rh, is_tex, is_raw, w0, sDrawTpage, clut, u0, v0);
             }
         }
@@ -2044,10 +2146,14 @@ void pal_gfx_draw_ot(u32 ot_addr, const u8 *guest_ram)
 
         if (len > 0) {
             if (len > 64) len = 64;
-            for (int i = 0; i < len; i++) {
-                pkt_buf[i] = read_ram32(guest_ram, ram_off + 4U + (u32)(i * 4));
+            if (ram_off + 4U + (u32)len * 4U <= 0x00200000U) {
+                render_ot_packet((const u32 *)(guest_ram + ram_off + 4U), len);
+            } else {
+                for (int i = 0; i < len; i++) {
+                    pkt_buf[i] = read_ram32(guest_ram, ram_off + 4U + (u32)(i * 4));
+                }
+                render_ot_packet(pkt_buf, len);
             }
-            render_ot_packet(pkt_buf, len);
         }
 
         if (next_addr == addr) break;

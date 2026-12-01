@@ -9,6 +9,13 @@ static u32 g_cached_head[4] = { 0u, 0u, 0u, 0u };
 static u32 g_crc32_table[256];
 static int g_crc32_init = 0;
 
+#define ICACHE_SIZE 512u
+typedef struct {
+    u32 addr;
+    Ps1RecompFunc fn;
+} IcacheEntry;
+static IcacheEntry s_icache[ICACHE_SIZE];
+
 static void init_crc32_table(void) {
     if (g_crc32_init) {
         return;
@@ -55,6 +62,7 @@ static void read_ram_head(Ps1Cpu *cpu, u32 phys, u32 out_head[4]) {
 }
 
 int ps1_overlay_detect(Ps1Cpu *cpu) {
+    memset(s_icache, 0, sizeof(s_icache));
     if (!cpu || !cpu->ram) {
         g_active_overlay = NULL;
         return 0;
@@ -103,6 +111,7 @@ int ps1_overlay_activate_by_name(const char *name) {
     if (!name) {
         return 0;
     }
+    memset(s_icache, 0, sizeof(s_icache));
     for (u32 i = 0; i < ps1_overlay_registry_count; i++) {
         const Ps1OverlayEntry *e = &ps1_overlay_registry[i];
         if (strcmp(e->name, name) == 0) {
@@ -124,6 +133,7 @@ void ps1_overlay_init(Ps1Cpu *cpu) {
     (void)cpu;
     g_active_overlay = NULL;
     memset(g_cached_head, 0, sizeof(g_cached_head));
+    memset(s_icache, 0, sizeof(s_icache));
     init_crc32_table();
     ps1_set_dispatch_fn(ps1_overlay_dispatch);
 }
@@ -132,27 +142,34 @@ void ps1_overlay_dispatch(Ps1Cpu *cpu, u32 addr) {
     u32 norm = (addr & 0x1FFFFFFFu) | 0x80000000u;
 
     if (cpu && cpu->ram) {
-        u32 phys = PS1_OVERLAY_LOAD_ADDR & PS1_RAM_MASK;
-        u32 head[4];
-        read_ram_head(cpu, phys, head);
-        if (memcmp(head, g_cached_head, 16u) != 0 ||
-            (norm >= PS1_OVERLAY_LOAD_ADDR && !g_active_overlay && (head[0] != 0u || head[1] != 0u))) {
+        const u32 *h = (const u32 *)(cpu->ram + (PS1_OVERLAY_LOAD_ADDR & PS1_RAM_MASK));
+        if (h[0] != g_cached_head[0] || h[1] != g_cached_head[1] ||
+            h[2] != g_cached_head[2] || h[3] != g_cached_head[3] ||
+            (norm >= PS1_OVERLAY_LOAD_ADDR && !g_active_overlay && (h[0] != 0u || h[1] != 0u))) {
             ps1_overlay_detect(cpu);
         }
     }
 
-    if (norm >= PS1_OVERLAY_LOAD_ADDR) {
-        if (g_active_overlay) {
-            Ps1RecompFunc ovl_fn = overlay_table_lookup(g_active_overlay, norm);
-            if (ovl_fn) {
-                ovl_fn(cpu);
-                return;
-            }
+    IcacheEntry *ice = &s_icache[(norm >> 2) & (ICACHE_SIZE - 1u)];
+    if (__builtin_expect(ice->addr == norm && ice->fn != NULL, 1)) {
+        ice->fn(cpu);
+        return;
+    }
+
+    if (norm >= PS1_OVERLAY_LOAD_ADDR && g_active_overlay) {
+        Ps1RecompFunc ovl_fn = overlay_table_lookup(g_active_overlay, norm);
+        if (ovl_fn) {
+            ice->addr = norm;
+            ice->fn = ovl_fn;
+            ovl_fn(cpu);
+            return;
         }
     }
 
     Ps1RecompFunc main_fn = ps1_recomp_lookup(addr);
     if (main_fn) {
+        ice->addr = norm;
+        ice->fn = main_fn;
         main_fn(cpu);
         return;
     }

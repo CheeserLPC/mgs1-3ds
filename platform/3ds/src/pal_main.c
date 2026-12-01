@@ -106,7 +106,7 @@ void pal_vsync_wait(void)
     }
     sNextVblTick += kVblPeriod;
     if (now > sNextVblTick + kVblPeriod) {
-        sNextVblTick = now + kVblPeriod;
+        sNextVblTick = now;
     }
 }
 
