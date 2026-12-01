@@ -25,12 +25,14 @@ def replace_exact(text: str, old: str, new: str, label: str) -> tuple[str, str]:
 
 
 def widen_frustum_block(text: str, reg: str) -> str:
-    """Widen standard 320x224 signed PS1 frustum checks in a single non-cascading pass."""
+    """Widen standard 320x224 (or prior -200/160) signed PS1 frustum checks to [-320..320] x [-220..220]."""
     repls = {
-        f"(int32_t)cpu->r[{reg}] < (-160)": f"(int32_t)cpu->r[{reg}] < (-200)",
-        f"(int32_t)cpu->r[{reg}] < 161": f"(int32_t)cpu->r[{reg}] < 201",
-        f"(int32_t)cpu->r[{reg}] < (-112)": f"(int32_t)cpu->r[{reg}] < (-160)",
-        f"(int32_t)cpu->r[{reg}] < 113": f"(int32_t)cpu->r[{reg}] < 161",
+        f"(int32_t)cpu->r[{reg}] < (-160)": f"(int32_t)cpu->r[{reg}] < (-320)",
+        f"(int32_t)cpu->r[{reg}] < 161": f"(int32_t)cpu->r[{reg}] < 321",
+        f"(int32_t)cpu->r[{reg}] < (-200)": f"(int32_t)cpu->r[{reg}] < (-320)",
+        f"(int32_t)cpu->r[{reg}] < 201": f"(int32_t)cpu->r[{reg}] < 321",
+        f"(int32_t)cpu->r[{reg}] < (-112)": f"(int32_t)cpu->r[{reg}] < (-220)",
+        f"(int32_t)cpu->r[{reg}] < 113": f"(int32_t)cpu->r[{reg}] < 221",
     }
     pattern = re.compile("|".join(re.escape(k) for k in repls))
     return pattern.sub(lambda m: repls[m.group(0)], text)
@@ -38,8 +40,23 @@ def widen_frustum_block(text: str, reg: str) -> str:
 
 def patch_recomp_01(path: Path) -> str:
     text = path.read_text(encoding="utf-8")
-    if "cpu->r[2] = ((int32_t)cpu->r[6] < 321 ? 1u : 0u);" in text:
+    if "cpu->r[2] = ((int32_t)cpu->r[6] < 421 ? 1u : 0u);" in text:
         return "recomp_01.c: already patched"
+
+    # Upgrade prior [-320..320] / [-160..160] patch directly if present
+    if "cpu->r[2] = ((int32_t)cpu->r[6] < 321 ? 1u : 0u);" in text:
+        repls = {
+            "< 321 ? 1u : 0u)": "< 421 ? 1u : 0u)",
+            "< (-320) ? 1u : 0u)": "< (-420) ? 1u : 0u)",
+            "< 161 ? 1u : 0u)": "< 241 ? 1u : 0u)",
+            "< (-160) ? 1u : 0u)": "< (-240) ? 1u : 0u)",
+            "< 201 ? 1u : 0u)": "< 321 ? 1u : 0u)",
+            "< (-200) ? 1u : 0u)": "< (-320) ? 1u : 0u)",
+        }
+        pat = re.compile("|".join(re.escape(k) for k in repls))
+        text = pat.sub(lambda m: repls[m.group(0)], text)
+        path.write_text(text, encoding="utf-8")
+        return "recomp_01.c: upgraded to [-420..420] x [-240..240]"
 
     old_1 = (
         "    cpu->r[2] = ((int32_t)cpu->r[6] < 161 ? 1u : 0u);\n"
@@ -73,10 +90,10 @@ def patch_recomp_01(path: Path) -> str:
         "      cpu->r[2] = ((int32_t)cpu->r[8] < (-112) ? 1u : 0u);"
     )
     new_1 = (
-        old_1.replace("< 161", "< 321")
-        .replace("< (-160)", "< (-320)")
-        .replace("< 113", "< 161")
-        .replace("< (-112)", "< (-160)")
+        old_1.replace("< 161", "< 421")
+        .replace("< (-160)", "< (-420)")
+        .replace("< 113", "< 241")
+        .replace("< (-112)", "< (-240)")
     )
     text, _ = replace_exact(text, old_1, new_1, "recomp_01.c (block 1)")
 
@@ -110,10 +127,10 @@ def patch_recomp_01(path: Path) -> str:
         "      cpu->r[2] = ((int32_t)cpu->r[10] < (-112) ? 1u : 0u);"
     )
     new_2 = (
-        old_2.replace("< 161", "< 321")
-        .replace("< (-160)", "< (-320)")
-        .replace("< 113", "< 161")
-        .replace("< (-112)", "< (-160)")
+        old_2.replace("< 161", "< 421")
+        .replace("< (-160)", "< (-420)")
+        .replace("< 113", "< 241")
+        .replace("< (-112)", "< (-240)")
     )
     text, _ = replace_exact(text, old_2, new_2, "recomp_01.c (block 2)")
 
@@ -162,8 +179,19 @@ def widen_gte_functions(text: str, reg: str = "3") -> tuple[str, bool]:
         if end < 0:
             end = len(text)
         seg = text[pos:end]
-        if f"(int32_t)cpu->r[{reg}] < (-112)" in seg:
-            seg = widen_frustum_block(seg, reg)
+        if f"(int32_t)cpu->r[{reg}] < (-112)" in seg or f"(int32_t)cpu->r[{reg}] < (-200)" in seg:
+            if f"(int32_t)cpu->r[{reg}] < (-200)" in seg:
+                # Upgrade prior [-200..200] x [-160..160] to [-320..320] x [-220..220]
+                up = {
+                    f"(int32_t)cpu->r[{reg}] < (-200)": f"(int32_t)cpu->r[{reg}] < (-320)",
+                    f"(int32_t)cpu->r[{reg}] < 201": f"(int32_t)cpu->r[{reg}] < 321",
+                    f"(int32_t)cpu->r[{reg}] < (-160)": f"(int32_t)cpu->r[{reg}] < (-220)",
+                    f"(int32_t)cpu->r[{reg}] < 161": f"(int32_t)cpu->r[{reg}] < 221",
+                }
+                pat = re.compile("|".join(re.escape(k) for k in up))
+                seg = pat.sub(lambda m: up[m.group(0)], seg)
+            else:
+                seg = widen_frustum_block(seg, reg)
             text = text[:pos] + seg + text[end:]
             changed = True
             idx = pos + len(seg)
@@ -313,6 +341,19 @@ def patch_recomp_09(path: Path) -> str:
 
 def patch_recomp_16(path: Path) -> str:
     text = path.read_text(encoding="utf-8")
+    if "((int32_t)cpu->r[2] < (-320) ? 1u : 0u);" in text:
+        return "recomp_16.c: already patched"
+    if "((int32_t)cpu->r[2] < (-200) ? 1u : 0u);" in text:
+        up = {
+            "< (-200) ? 1u : 0u)": "< (-320) ? 1u : 0u)",
+            "< 201 ? 1u : 0u)": "< 321 ? 1u : 0u)",
+            "< (-160) ? 1u : 0u)": "< (-220) ? 1u : 0u)",
+            "< 161 ? 1u : 0u)": "< 221 ? 1u : 0u)",
+        }
+        pat = re.compile("|".join(re.escape(k) for k in up))
+        text = pat.sub(lambda m: up[m.group(0)], text)
+        path.write_text(text, encoding="utf-8")
+        return "recomp_16.c: upgraded to [-320..320] x [-220..220]"
 
     old_1 = (
         "    cpu->r[2] = ((int32_t)cpu->r[2] < (-160) ? 1u : 0u);\n"
@@ -359,7 +400,7 @@ def patch_fog_overlay(path: Path, optional: bool = False) -> str:
     if changed:
         path.write_text(text, encoding="utf-8")
         return f"overlays/{path.name}: patched"
-    if "(int32_t)cpu->r[3] < (-200)" in text:
+    if "(int32_t)cpu->r[3] < (-320)" in text:
         return f"overlays/{path.name}: already patched"
     if optional:
         return f"overlays/{path.name}: no fog frustum"
@@ -448,20 +489,33 @@ def main() -> int:
     d3_r01 = rdir.parent / "recomp_disc3" / "recomp_01.c"
     if d3_r01.exists():
         txt = d3_r01.read_text(encoding="utf-8")
-        if "< 321 ? 1u : 0u)" not in txt:
+        if "< 421 ? 1u : 0u)" not in txt:
             repls = {
-                "< 161 ? 1u : 0u)": "< 321 ? 1u : 0u)",
-                "< (-160) ? 1u : 0u)": "< (-320) ? 1u : 0u)",
-                "< 113 ? 1u : 0u)": "< 161 ? 1u : 0u)",
-                "< (-112) ? 1u : 0u)": "< (-160) ? 1u : 0u)",
+                "< 321 ? 1u : 0u)": "< 421 ? 1u : 0u)",
+                "< (-320) ? 1u : 0u)": "< (-420) ? 1u : 0u)",
+                "< 161 ? 1u : 0u)": "< 241 ? 1u : 0u)",
+                "< (-160) ? 1u : 0u)": "< (-240) ? 1u : 0u)",
+                "< 113 ? 1u : 0u)": "< 241 ? 1u : 0u)",
+                "< (-112) ? 1u : 0u)": "< (-240) ? 1u : 0u)",
             }
+            if "< 321 ? 1u : 0u)" not in txt:
+                repls["< 161 ? 1u : 0u)"] = "< 421 ? 1u : 0u)"
+                repls["< (-160) ? 1u : 0u)"] = "< (-420) ? 1u : 0u)"
             pat = re.compile("|".join(re.escape(k) for k in repls))
             new_txt = pat.sub(lambda m: repls[m.group(0)], txt)
             if new_txt != txt:
                 d3_r01.write_text(new_txt, encoding="utf-8")
-                logs.append("recomp_disc3/recomp_01.c: widened culling to [-320..320]")
+                logs.append("recomp_disc3/recomp_01.c: widened culling to [-420..420] x [-240..240]")
         else:
             logs.append("recomp_disc3/recomp_01.c: already patched")
+
+    d3_r02 = rdir.parent / "recomp_disc3" / "recomp_02.c"
+    if d3_r02.exists():
+        txt = d3_r02.read_text(encoding="utf-8")
+        new_txt, changed = widen_gte_functions(txt, "3")
+        if changed:
+            d3_r02.write_text(new_txt, encoding="utf-8")
+            logs.append("recomp_disc3/recomp_02.c: widened GTE culling to [-320..320] x [-220..220]")
 
     for line in logs:
         print(" ", line)

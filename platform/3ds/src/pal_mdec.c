@@ -41,6 +41,7 @@ static bool sTablesInited = false;
 static u16 sYuvLutR[1024];
 static u16 sYuvLutG[1024];
 static u16 sYuvLutB[1024];
+static u8  sClampU8[1024];
 static bool sYuvLutInited = false;
 
 static inline u8 clamp_u8(s32 v)
@@ -64,7 +65,9 @@ static void init_yuv_luts(void)
         return;
     }
     for (int i = 0; i < 1024; i++) {
-        u32 c = (u32)clamp_u8(i - 256) >> 3;
+        u8 u = clamp_u8(i - 256);
+        sClampU8[i] = u;
+        u32 c = (u32)u >> 3;
         sYuvLutR[i] = (u16)c;
         sYuvLutG[i] = (u16)(c << 5);
         sYuvLutB[i] = (u16)(c << 10);
@@ -423,25 +426,29 @@ static inline void yuv_quad_24bit(const s8 *y_top, const s8 *y_bot,
     s32 g_base = ((-1408 * cb_v - 2926 * cr_v + 2048) >> 12) + 128;
     s32 b_base = ((7258 * cb_v + 2048) >> 12) + 128;
 
+    s32 r_off = r_base + 256;
+    s32 g_off = g_base + 256;
+    s32 b_off = b_base + 256;
+
     s32 y00 = y_top[0];
-    dst_top[0] = clamp_u8(y00 + r_base);
-    dst_top[1] = clamp_u8(y00 + g_base);
-    dst_top[2] = clamp_u8(y00 + b_base);
+    dst_top[0] = sClampU8[y00 + r_off];
+    dst_top[1] = sClampU8[y00 + g_off];
+    dst_top[2] = sClampU8[y00 + b_off];
 
     s32 y01 = y_top[1];
-    dst_top[3] = clamp_u8(y01 + r_base);
-    dst_top[4] = clamp_u8(y01 + g_base);
-    dst_top[5] = clamp_u8(y01 + b_base);
+    dst_top[3] = sClampU8[y01 + r_off];
+    dst_top[4] = sClampU8[y01 + g_off];
+    dst_top[5] = sClampU8[y01 + b_off];
 
     s32 y10 = y_bot[0];
-    dst_bot[0] = clamp_u8(y10 + r_base);
-    dst_bot[1] = clamp_u8(y10 + g_base);
-    dst_bot[2] = clamp_u8(y10 + b_base);
+    dst_bot[0] = sClampU8[y10 + r_off];
+    dst_bot[1] = sClampU8[y10 + g_off];
+    dst_bot[2] = sClampU8[y10 + b_off];
 
     s32 y11 = y_bot[1];
-    dst_bot[3] = clamp_u8(y11 + r_base);
-    dst_bot[4] = clamp_u8(y11 + g_base);
-    dst_bot[5] = clamp_u8(y11 + b_base);
+    dst_bot[3] = sClampU8[y11 + r_off];
+    dst_bot[4] = sClampU8[y11 + g_off];
+    dst_bot[5] = sClampU8[y11 + b_off];
 }
 
 static inline void yuv_half_24bit(const s8 *yl, const s8 *yr,

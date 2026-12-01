@@ -12,5 +12,7 @@ extern int g_mgs_is_disc3;
 #define MGS_ADDR_MTS_PAD_IN    (g_mgs_is_disc3 ? 0x800BF478u : 0x800C14E0u)
 #define MGS_ADDR_MTS_PAD_RECV  (g_mgs_is_disc3 ? 0x800BF418u : 0x800C1480u)
 #define MGS_ADDR_GV_EXEC_RA    (g_mgs_is_disc3 ? 0x80014EE0u : 0x80014FDCu)
+#define MGS_PHYS_VSYNC_CNT1    (g_mgs_is_disc3 ? 0x000A8DB4u : 0x000AB160u)
+#define MGS_PHYS_VSYNC_CNT2    (g_mgs_is_disc3 ? 0x000A1A04u : 0x000A3DB0u)
 
 #endif /* MGS_ADDRS_H */

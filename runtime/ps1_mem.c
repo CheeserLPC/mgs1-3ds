@@ -1,5 +1,6 @@
 #include "ps1_mem.h"
 #include "ps1_pal_shim.h"
+#include "mgs_addrs.h"
 #include <string.h>
 
 static inline u32 ps1_phys_addr(u32 addr) {
@@ -69,7 +70,7 @@ u32 ps1_r32(Ps1Cpu *cpu, u32 addr) {
         return 0;
     }
     u32 phys = ps1_phys_addr(addr);
-    if (__builtin_expect(phys == 0x000AB160u || phys == 0x000A3DB0u, 0)) {
+    if (__builtin_expect(phys == MGS_PHYS_VSYNC_CNT1 || phys == MGS_PHYS_VSYNC_CNT2, 0)) {
         static u32 s_vsync_poll = 0;
         if ((++s_vsync_poll & 31u) == 0u) {
             ps1_pump_vblank(cpu);

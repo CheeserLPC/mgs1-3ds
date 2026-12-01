@@ -144,6 +144,7 @@ void ps1_mmio_flush_pending_ot(Ps1Cpu *cpu) {
 
 static u32 s_ot_count = 0;
 static u8  s_cd_read_is_stream = 0;
+static u8  s_str_has_video = 0;
 static int s_str_sector_halves = 0;
 static int s_boot_disc_num = 1;
 static int s_cd_nop_after_stop = 0;
@@ -167,6 +168,7 @@ void ps1_mmio_init(Ps1Cpu *cpu) {
     g_ps1_has_pending_ot = 0;
     s_pending_ot_madr = 0;
     s_cd_read_is_stream = 0;
+    s_str_has_video = 0;
     s_str_sector_halves = 0;
     s_cd_nop_after_stop = 0;
     s_cd_shell_open_polls = 0;
@@ -831,6 +833,9 @@ static int cd_read_next_sector(Ps1Cpu *cpu) {
         g_mmio.cd_data_pos = 24;
         g_mmio.cd_data_len = 24 + 2048;
     }
+    if (s_cd_read_is_stream) {
+        s_str_has_video = 1u;
+    }
     g_mmio.cd_resp_pos = 0;
     g_mmio.cd_resp_len = 1;
     g_mmio.cd_resp[0] = 0x22u;
@@ -848,7 +853,7 @@ void ps1_cd_tick(Ps1Cpu *cpu) {
         ps1_w8(cpu, MGS_ADDR_CD_STATUS, 2u); /* CdlComplete fail-safe */
     }
 
-    if (s_cd_read_is_stream && !(g_mmio.cd_mode & 0x08u)) {
+    if (s_cd_read_is_stream && (!(g_mmio.cd_mode & 0x08u) || s_str_has_video)) {
         /* Unfiltered 2x CD-ROM STR FMV stream (CdRead2(0x1C0)):
          * 150 sectors/sec at 60 Hz = 2.5 sectors/VBlank (5 halves per tick),
          * never stopping early just because an XA audio sector was fed. */
@@ -957,6 +962,7 @@ static void cd_exec_cmd(Ps1Cpu *cpu, u8 cmd) {
     case 0x06u: /* CdlReadN */
     case 0x1Bu: /* CdlReadS */
         s_cd_read_is_stream = (cmd == 0x1Bu) ? 1u : 0u;
+        s_str_has_video = 0;
         s_str_sector_halves = 0;
         g_mmio.cd_reading = 1;
         g_mmio.cd_resp[0] = 0x22u;

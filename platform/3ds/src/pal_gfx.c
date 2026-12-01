@@ -77,6 +77,8 @@ static u16  sDispVisH   = 240;
 static bool sDispBufDirty[2]   = { false, false };
 static u16  sDispDirtyY0[2]    = { 240, 240 };
 static u16  sDispDirtyY1[2]    = { 0, 0 };
+static u16  sDispBufBaseX[2]   = { 0, 320 };
+static u16  sDispBufBaseY[2]   = { 0, 0 };
 static bool sBufHadVramBlit[2] = { false, false };
 static bool sGfxExtraDirty     = false;
 static bool sDispFlipDirty     = false;
@@ -934,12 +936,17 @@ static inline int cur_fb_y(void)
 
 static void mark_disp_vram_dirty(int ix, int iy, int iw, int ih)
 {
-    if (ix < 320 && ix + iw > 0 && iy < 240 && iy + ih > 0) {
+    bool is_24bit = (sDispMode & 0x10U) != 0;
+    int buf_w = is_24bit ? 480 : 320;
+
+    if (ix < buf_w && ix + iw > 0 && iy < 240 && iy + ih > 0) {
         int y0 = (iy < 0) ? 0 : iy;
         int y1 = ((iy + ih) > 240) ? 240 : (iy + ih);
         if (y0 < y1) {
             if ((u16)y0 < sDispDirtyY0[0]) sDispDirtyY0[0] = (u16)y0;
             if ((u16)y1 > sDispDirtyY1[0]) sDispDirtyY1[0] = (u16)y1;
+            sDispBufBaseX[0] = 0;
+            sDispBufBaseY[0] = 0;
             sDispBufDirty[0] = true;
             sGfxExtraDirty = true;
         }
@@ -947,23 +954,30 @@ static void mark_disp_vram_dirty(int ix, int iy, int iw, int ih)
 
     bool vert_split = (sDispY >= 240 || cur_fb_y() >= 240);
     if (!vert_split) {
-        if (ix < 640 && ix + iw > 320 && iy < 240 && iy + ih > 0) {
+        int bx1 = is_24bit ? 480 : 320;
+        if (ix < bx1 + buf_w && ix + iw > bx1 && iy < 240 && iy + ih > 0) {
             int y0 = (iy < 0) ? 0 : iy;
             int y1 = ((iy + ih) > 240) ? 240 : (iy + ih);
             if (y0 < y1) {
                 if ((u16)y0 < sDispDirtyY0[1]) sDispDirtyY0[1] = (u16)y0;
                 if ((u16)y1 > sDispDirtyY1[1]) sDispDirtyY1[1] = (u16)y1;
+                sDispBufBaseX[1] = (u16)bx1;
+                sDispBufBaseY[1] = 0;
                 sDispBufDirty[1] = true;
                 sGfxExtraDirty = true;
             }
         }
-    } else {
-        if (ix < 320 && ix + iw > 0 && iy < 480 && iy + ih > 240) {
-            int y0 = (iy < 240) ? 0 : (iy - 240);
-            int y1 = ((iy + ih) > 480) ? 240 : ((iy + ih) - 240);
+    }
+    if (vert_split || is_24bit) {
+        int by1 = (iy >= 256 || sDispY >= 256) ? 256 : 240;
+        if (ix < buf_w && ix + iw > 0 && iy < by1 + 240 && iy + ih > by1) {
+            int y0 = (iy < by1) ? 0 : (iy - by1);
+            int y1 = ((iy + ih) > by1 + 240) ? 240 : ((iy + ih) - by1);
             if (y0 < y1) {
                 if ((u16)y0 < sDispDirtyY0[1]) sDispDirtyY0[1] = (u16)y0;
                 if ((u16)y1 > sDispDirtyY1[1]) sDispDirtyY1[1] = (u16)y1;
+                sDispBufBaseX[1] = 0;
+                sDispBufBaseY[1] = (u16)by1;
                 sDispBufDirty[1] = true;
                 sGfxExtraDirty = true;
             }
@@ -1056,11 +1070,13 @@ static inline void fb_screen_to_uv(float sx, float sy, float *out_u, float *out_
     *out_v = py * (1.0f / 512.0f);
 }
 
-static void record_batch(int start, int nverts, int target_blend, int target_tev, C3D_Tex *target_tex)
+static void record_batch_ex(int start, int nverts, int target_blend, int target_tev, C3D_Tex *target_tex, bool use_scissor)
 {
     bool sc_on = false;
     u16 sc_l = 0, sc_t = 0, sc_r = 0, sc_b = 0;
-    compute_cur_scissor(&sc_on, &sc_l, &sc_t, &sc_r, &sc_b);
+    if (use_scissor) {
+        compute_cur_scissor(&sc_on, &sc_l, &sc_t, &sc_r, &sc_b);
+    }
 
     bool state_changed = (sBatchCount == 0) ||
                          (target_blend != sCurBlend) ||
@@ -1096,17 +1112,29 @@ static void record_batch(int start, int nverts, int target_blend, int target_tev
     sVtxCount += nverts;
 }
 
+static void record_batch(int start, int nverts, int target_blend, int target_tev, C3D_Tex *target_tex)
+{
+    record_batch_ex(start, nverts, target_blend, target_tev, target_tex, true);
+}
+
 /* -------------------------------------------------------------------------
  * Direct VRAM Display Buffer Blit (for MDEC / CPU-rendered framebuffers)
  * ------------------------------------------------------------------------- */
 static C3D_Tex sDispSliceTex[2];
 static bool sDispSliceTexInit[2] = { false, false };
 
+static inline u32 rgb24_pair_to_5551(const u8 *p)
+{
+    u32 p0 = (((u32)p[0] >> 3) << 11) | (((u32)p[1] >> 3) << 6) | (((u32)p[2] >> 3) << 1) | 1U;
+    u32 p1 = (((u32)p[3] >> 3) << 11) | (((u32)p[4] >> 3) << 6) | (((u32)p[5] >> 3) << 1) | 1U;
+    return p0 | (p1 << 16);
+}
+
 static void draw_vram_dispbuf_vbo(int buf)
 {
-    bool vert_split = (sDispY >= 240 && sDispX < 320);
-    int base_x = buf ? (vert_split ? 0 : 320) : 0;
-    int base_y = (buf && vert_split) ? 240 : 0;
+    bool is_24bit = (sDispMode & 0x10U) != 0;
+    int base_x = (int)sDispBufBaseX[buf];
+    int base_y = (int)sDispBufBaseY[buf];
     int vis_limit = (sDispVisH > 0 && sDispVisH <= 240) ? (int)sDispVisH : 240;
     int y0 = (int)sDispDirtyY0[buf];
     int y1 = (int)sDispDirtyY1[buf];
@@ -1141,14 +1169,27 @@ static void draw_vram_dispbuf_vbo(int buf)
             int row_y = base_y + (int)(ty << 3);
             for (u32 tx = 0; tx < tiles_x; tx++) {
                 u32 *tile32 = (u32 *)(dst + ((ty * tiles_x + tx) << 6));
-                int vx = base_x + (int)slices[s].tp_x + (int)(tx << 3);
-                for (int ly = 0; ly < 8; ly++) {
-                    const u32 *row32 = (const u32 *)&sVram[((size_t)(row_y + ly) << 10) + vx];
-                    int rb = kRowBase32[ly];
-                    tile32[rb + 0] = psx32_to_5551(row32[0]);
-                    tile32[rb + 2] = psx32_to_5551(row32[1]);
-                    tile32[rb + 8] = psx32_to_5551(row32[2]);
-                    tile32[rb + 10] = psx32_to_5551(row32[3]);
+                int px_x = (int)slices[s].tp_x + (int)(tx << 3);
+                if (is_24bit) {
+                    int byte_x = px_x * 3;
+                    for (int ly = 0; ly < 8; ly++) {
+                        const u8 *src24 = (const u8 *)&sVram[((size_t)(row_y + ly) << 10) + base_x] + byte_x;
+                        int rb = kRowBase32[ly];
+                        tile32[rb + 0]  = rgb24_pair_to_5551(src24 + 0);
+                        tile32[rb + 2]  = rgb24_pair_to_5551(src24 + 6);
+                        tile32[rb + 8]  = rgb24_pair_to_5551(src24 + 12);
+                        tile32[rb + 10] = rgb24_pair_to_5551(src24 + 18);
+                    }
+                } else {
+                    int vx = base_x + px_x;
+                    for (int ly = 0; ly < 8; ly++) {
+                        const u32 *row32 = (const u32 *)&sVram[((size_t)(row_y + ly) << 10) + vx];
+                        int rb = kRowBase32[ly];
+                        tile32[rb + 0] = psx32_to_5551(row32[0]);
+                        tile32[rb + 2] = psx32_to_5551(row32[1]);
+                        tile32[rb + 8] = psx32_to_5551(row32[2]);
+                        tile32[rb + 10] = psx32_to_5551(row32[3]);
+                    }
                 }
             }
         }
@@ -1169,7 +1210,7 @@ static void draw_vram_dispbuf_vbo(int buf)
         emit_vbo_vtx(&v[3], x0, fy0, 128, 128, 128, 255, 0.0f, v_top);
         emit_vbo_vtx(&v[4], x1, fy1, 128, 128, 128, 255, 1.0f, v_bot);
         emit_vbo_vtx(&v[5], x0, fy1, 128, 128, 128, 255, 0.0f, v_bot);
-        record_batch(start, 6, 0, 2, &sDispSliceTex[s]);
+        record_batch_ex(start, 6, 0, 2, &sDispSliceTex[s], false);
     }
 }
 
