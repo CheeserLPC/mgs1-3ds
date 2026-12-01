@@ -271,47 +271,62 @@ static void bios_printf(Ps1Cpu *cpu) {
 }
 
 static void update_pad_buffers(Ps1Cpu *cpu) {
-    u16 btns = pal_pad_read(0);
+    u16 p0_btns = pal_pad_read(0);
+    int active_port = pal_pad_get_active_port();
+    u16 btns = (active_port == 0) ? p0_btns : pal_pad_read(active_port);
     u8 lx = 128, ly = 128, rx = 128, ry = 128;
     extern void pal_pad_read_analog(int port, u8 *lx, u8 *ly, u8 *rx, u8 *ry);
-    pal_pad_read_analog(0, &lx, &ly, &rx, &ry);
+    pal_pad_read_analog(active_port, &lx, &ly, &rx, &ry);
 
     /* MGS1 native MTS pad buffers: 0x800C14E0 (MTS_PAD_IN[2]) and 0x800C1480 (PAD_RECV_BUF[2]) */
     if (cpu && cpu->ram) {
-        /* Pad 0 (PORT1): active DualShock analog pad */
-        ps1_w16(cpu, 0x800C14E0u + 0u, 2u);      /* flag = MTS_PAD_ANALOG */
-        ps1_w16(cpu, 0x800C14E0u + 2u, btns);    /* button (active-low) */
-        ps1_w8(cpu,  0x800C14E0u + 4u, rx);      /* rx (C-Stick X) */
-        ps1_w8(cpu,  0x800C14E0u + 5u, ry);      /* ry (C-Stick Y) */
-        ps1_w8(cpu,  0x800C14E0u + 6u, lx);      /* lx (Circle Pad X) */
-        ps1_w8(cpu,  0x800C14E0u + 7u, ly);      /* ly (Circle Pad Y) */
+        u32 act_in   = 0x800C14E0u + (u32)active_port * 8u;
+        u32 act_recv = 0x800C1480u + (u32)active_port * 0x20u;
+        u32 off_in   = 0x800C14E0u + (u32)(1 - active_port) * 8u;
+        u32 off_recv = 0x800C1480u + (u32)(1 - active_port) * 0x20u;
 
-        /* Pad 0 raw recv buffer: offset 2 is button_hi (bits 8-15), offset 3 is button_lo (bits 0-7) */
-        ps1_w8(cpu,  0x800C1480u + 0u, 0x00u);   /* result = success */
-        ps1_w8(cpu,  0x800C1480u + 1u, 0x73u);   /* type_size = DualShock analog */
-        ps1_w8(cpu,  0x800C1480u + 2u, (u8)((btns >> 8) & 0xFFu));
-        ps1_w8(cpu,  0x800C1480u + 3u, (u8)(btns & 0xFFu));
-        ps1_w8(cpu,  0x800C1480u + 4u, rx);
-        ps1_w8(cpu,  0x800C1480u + 5u, ry);
-        ps1_w8(cpu,  0x800C1480u + 6u, lx);
-        ps1_w8(cpu,  0x800C1480u + 7u, ly);
+        /* Active port: DualShock analog pad */
+        ps1_w16(cpu, act_in + 0u, 2u);      /* flag = MTS_PAD_ANALOG */
+        ps1_w16(cpu, act_in + 2u, btns);    /* button (active-low) */
+        ps1_w8(cpu,  act_in + 4u, rx);      /* rx (C-Stick X) */
+        ps1_w8(cpu,  act_in + 5u, ry);      /* ry (C-Stick Y) */
+        ps1_w8(cpu,  act_in + 6u, lx);      /* lx (Circle Pad X) */
+        ps1_w8(cpu,  act_in + 7u, ly);      /* ly (Circle Pad Y) */
 
-        /* Pad 1 (PORT2): disconnected */
-        ps1_w16(cpu, 0x800C14E8u + 0u, 0u);      /* flag = MTS_PAD_INACTIVE */
-        ps1_w16(cpu, 0x800C14E8u + 2u, 0xFFFFu); /* button = nothing pressed */
-        ps1_w8(cpu,  0x800C14A0u + 0u, 0xFFu);   /* result = disconnected */
+        /* Active port raw recv buffer */
+        ps1_w8(cpu,  act_recv + 0u, 0x00u); /* result = success */
+        ps1_w8(cpu,  act_recv + 1u, 0x73u); /* type_size = DualShock analog */
+        ps1_w8(cpu,  act_recv + 2u, (u8)((btns >> 8) & 0xFFu));
+        ps1_w8(cpu,  act_recv + 3u, (u8)(btns & 0xFFu));
+        ps1_w8(cpu,  act_recv + 4u, rx);
+        ps1_w8(cpu,  act_recv + 5u, ry);
+        ps1_w8(cpu,  act_recv + 6u, lx);
+        ps1_w8(cpu,  act_recv + 7u, ly);
+
+        /* Inactive port: disconnected */
+        ps1_w16(cpu, off_in + 0u, 0u);      /* flag = MTS_PAD_INACTIVE */
+        ps1_w16(cpu, off_in + 2u, 0xFFFFu); /* button = nothing pressed */
+        ps1_w8(cpu,  off_in + 4u, 128u);
+        ps1_w8(cpu,  off_in + 5u, 128u);
+        ps1_w8(cpu,  off_in + 6u, 128u);
+        ps1_w8(cpu,  off_in + 7u, 128u);
+        ps1_w8(cpu,  off_recv + 0u, 0xFFu); /* result = disconnected */
     }
 
     /* Standard BIOS InitPAD buffers (if active) */
     if (g_bios.pad_started) {
-        if (g_bios.pad_buf1 && g_bios.pad_siz1 >= 4u) {
-            ps1_w8(cpu, g_bios.pad_buf1 + 0u, 0x00u);
-            ps1_w8(cpu, g_bios.pad_buf1 + 1u, 0x41u);
-            ps1_w8(cpu, g_bios.pad_buf1 + 2u, (u8)((btns >> 8) & 0xFFu));
-            ps1_w8(cpu, g_bios.pad_buf1 + 3u, (u8)(btns & 0xFFu));
+        u32 act_buf = (active_port == 0) ? g_bios.pad_buf1 : g_bios.pad_buf2;
+        u32 act_siz = (active_port == 0) ? g_bios.pad_siz1 : g_bios.pad_siz2;
+        u32 off_buf = (active_port == 0) ? g_bios.pad_buf2 : g_bios.pad_buf1;
+        u32 off_siz = (active_port == 0) ? g_bios.pad_siz2 : g_bios.pad_siz1;
+        if (act_buf && act_siz >= 4u) {
+            ps1_w8(cpu, act_buf + 0u, 0x00u);
+            ps1_w8(cpu, act_buf + 1u, 0x41u);
+            ps1_w8(cpu, act_buf + 2u, (u8)((btns >> 8) & 0xFFu));
+            ps1_w8(cpu, act_buf + 3u, (u8)(btns & 0xFFu));
         }
-        if (g_bios.pad_buf2 && g_bios.pad_siz2 >= 4u) {
-            ps1_w8(cpu, g_bios.pad_buf2 + 0u, 0xFFu);
+        if (off_buf && off_siz >= 4u) {
+            ps1_w8(cpu, off_buf + 0u, 0xFFu);
         }
     }
 }
@@ -935,6 +950,7 @@ static u32 mc_open(Ps1Cpu *cpu, const char *path, u32 mode) {
         }
         pal_memcard_flush(port);
         first = (int)free_list[0];
+        pal_3ds_log("[MC] open_creat port=%d blk=%d name=%s\n", port, first, fname);
     } else if (first < 0) {
         return 0xFFFFFFFFu;
     }
@@ -1367,7 +1383,10 @@ void ps1_bios_b0(Ps1Cpu *cpu) {
                     cur = (next < MC_USER_BLOCKS) ? (int)next : -1;
                 }
                 pal_memcard_flush(port);
+                pal_3ds_log("[MC] erase port=%d name=%s ok\n", port, fname);
                 cpu->r[2] = 1;
+            } else {
+                pal_3ds_log("[MC] erase port=%d name=%s NOT FOUND\n", port, fname);
             }
         }
         break;

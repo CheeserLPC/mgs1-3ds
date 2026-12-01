@@ -1237,7 +1237,7 @@ void pal_gfx_end_frame(void)
             if (b->tex == FB_TEX_SENTINEL_PREV) {
                 real_tex = &sPoolTex[prev_slot];
             } else if (b->tex == FB_TEX_SENTINEL_CUR) {
-                if (snap_slot < 0 || (non_self_dirty && mid_snaps < 4)) {
+                if (snap_slot < 0 || (non_self_dirty && mid_snaps < 32)) {
                     int dst_slot = sScratchSlot;
                     C3D_FrameDrawOn(sPoolTarget[dst_slot]);
                     C3D_SetViewport(0, 0, 240, 400);

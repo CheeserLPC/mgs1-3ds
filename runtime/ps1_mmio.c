@@ -32,6 +32,7 @@ __attribute__((weak)) u16 pal_pad_read(int port) {
     (void)port;
     return 0xFFFFu; /* PS1 active-low: all buttons released */
 }
+__attribute__((weak)) int pal_pad_get_active_port(void) { return 0; }
 __attribute__((weak)) void pal_vsync_wait(void) {}
 __attribute__((weak)) void pal_audio_init(void) {}
 __attribute__((weak)) void pal_audio_pump(void) {}

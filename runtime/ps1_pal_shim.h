@@ -35,6 +35,7 @@ void pal_gfx_gp0(u32 word);
 void pal_gfx_gp1(u32 word);
 
 u16  pal_pad_read(int port);
+int  pal_pad_get_active_port(void);
 void pal_vsync_wait(void);
 
 #ifdef __cplusplus

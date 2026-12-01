@@ -24,6 +24,25 @@ void pal_3ds_log(const char *fmt, ...)
     svcOutputDebugString(buf, (s32)n);
 }
 
+void pal_bottom_draw_port_button(int port)
+{
+    if (!sBottomConsole.consoleInitialised) {
+        consoleInit(GFX_BOTTOM, &sBottomConsole);
+    }
+    int saved_x = sBottomConsole.cursorX;
+    int saved_y = sBottomConsole.cursorY;
+    const char *bg = (port == 0) ? "\x1b[44;37;1m" : "\x1b[41;37;1m";
+    const char *lbl = (port == 0) ? "P1" : "P2";
+    printf("\x1b[25;34H%s      " CONSOLE_RESET, bg);
+    printf("\x1b[26;34H%s      " CONSOLE_RESET, bg);
+    printf("\x1b[27;34H%s  %s  " CONSOLE_RESET, bg, lbl);
+    printf("\x1b[28;34H%s      " CONSOLE_RESET, bg);
+    printf("\x1b[29;34H%s      " CONSOLE_RESET, bg);
+    fflush(stdout);
+    sBottomConsole.cursorX = saved_x;
+    sBottomConsole.cursorY = saved_y;
+}
+
 void pal_fps_toggle(void)
 {
     sShowFps = !sShowFps;
@@ -33,6 +52,7 @@ void pal_fps_toggle(void)
         }
     } else if (sBottomConsole.consoleInitialised) {
         consoleClear();
+        pal_bottom_draw_port_button(pal_pad_get_active_port());
     }
 }
 
@@ -113,6 +133,7 @@ void pal_vsync_wait(void)
 int __wrap_main(int argc, char **argv)
 {
     gfxInitDefault();
+    pal_bottom_draw_port_button(pal_pad_get_active_port());
     osSetSpeedupEnable(true);
     APT_SetAppCpuTimeLimit(30);
     consoleInit(GFX_BOTTOM, &sBottomConsole);

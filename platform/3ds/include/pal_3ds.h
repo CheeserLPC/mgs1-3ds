@@ -33,6 +33,8 @@ void pal_gfx_gp1(u32 word);
 /* Input & VSync */
 u16  pal_pad_read(int port);
 void pal_pad_read_analog(int port, u8 *lx, u8 *ly, u8 *rx, u8 *ry);
+int  pal_pad_get_active_port(void);
+void pal_bottom_draw_port_button(int port);
 void pal_vsync_wait(void);
 void pal_apt_check(void);
 

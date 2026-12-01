@@ -22,14 +22,50 @@
 
 extern void pal_fps_toggle(void);
 
-u16 pal_pad_read(int port)
+static int sActivePort = 0; /* 0 = P1, 1 = P2 */
+
+int pal_pad_get_active_port(void)
 {
-    if (port != 0) {
-        return 0xFFFFU;
+    return sActivePort;
+}
+
+static void pad_poll_ui_toggles(u32 held)
+{
+    /* L+R toggles FPS display */
+    {
+        static bool sPrevLR = false;
+        bool cur_lr = ((held & (KEY_L | KEY_R)) == (KEY_L | KEY_R));
+        if (cur_lr && !sPrevLR) {
+            pal_fps_toggle();
+        }
+        sPrevLR = cur_lr;
     }
 
+    /* Bottom-right touch button (x >= 256, y >= 184) toggles P1 / P2 port */
+    {
+        static bool sPrevTouch = false;
+        bool cur_touch = (held & KEY_TOUCH) != 0;
+        if (cur_touch && !sPrevTouch) {
+            touchPosition touch;
+            hidTouchRead(&touch);
+            if (touch.px >= 256 && touch.py >= 184) {
+                sActivePort ^= 1;
+                pal_bottom_draw_port_button(sActivePort);
+            }
+        }
+        sPrevTouch = cur_touch;
+    }
+}
+
+u16 pal_pad_read(int port)
+{
     hidScanInput();
     u32 held = hidKeysHeld();
+    pad_poll_ui_toggles(held);
+
+    if (port != sActivePort) {
+        return 0xFFFFU;
+    }
 
     /* PS1 pad buttons are active-low (0 = pressed, 1 = released) */
     u16 mask = 0xFFFFU;
@@ -52,15 +88,6 @@ u16 pal_pad_read(int port)
     if (held & KEY_START)   mask &= (u16)~PSX_PAD_START;
     if (held & KEY_SELECT)  mask &= (u16)~PSX_PAD_SELECT;
 
-    {
-        static bool sPrevLR = false;
-        bool cur_lr = ((held & (KEY_L | KEY_R)) == (KEY_L | KEY_R));
-        if (cur_lr && !sPrevLR) {
-            pal_fps_toggle();
-        }
-        sPrevLR = cur_lr;
-    }
-
     return mask;
 }
 
@@ -77,7 +104,7 @@ static u8 scale_axis(s16 val, bool invert)
 
 void pal_pad_read_analog(int port, u8 *lx, u8 *ly, u8 *rx, u8 *ry)
 {
-    if (port != 0) {
+    if (port != sActivePort) {
         if (lx) *lx = 128;
         if (ly) *ly = 128;
         if (rx) *rx = 128;
