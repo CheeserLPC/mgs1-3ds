@@ -743,6 +743,9 @@ static int cd_read_next_sector(Ps1Cpu *cpu) {
                 fseek(g_mmio.cd_fp, (long)off, SEEK_SET);
             }
             got = (u32)fread(s_cd_sync_stage, 2352, CD_CHUNK_SECTORS, g_mmio.cd_fp);
+#ifdef __3DS__
+            pal_bottom_ui_tick();
+#endif
             if (got > 0u) {
                 s_cd_file_lba = chunk_base + got;
             } else {
@@ -791,6 +794,9 @@ static int cd_read_next_sector(Ps1Cpu *cpu) {
             fseek(g_mmio.cd_fp, (long)off, SEEK_SET);
         }
         if (fread(g_mmio.cd_sector, 1, 2352, g_mmio.cd_fp) == 2352) {
+#ifdef __3DS__
+            pal_bottom_ui_tick();
+#endif
             s_cd_file_lba = cur_lba + 1u;
         } else {
             s_cd_file_lba = 0xFFFFFFFFu;

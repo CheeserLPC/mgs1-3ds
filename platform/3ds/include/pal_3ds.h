@@ -70,7 +70,12 @@ int  pal_memcard_read_sector(int port, u32 sector, u8 *buf);
 int  pal_memcard_write_sector(int port, u32 sector, const u8 *buf);
 int  pal_memcard_flush(int port);
 
-/* CD Disc Switching */
+/* CD Disc Switching & Bottom-Screen Tactical UI */
+int  pal_disc_selector_run(void);
+void pal_bottom_ui_tick(void);
+void pal_bottom_ui_on_frame(double fps, int show_fps, int fps_valid);
+void pal_bottom_ui_set_fps_visible(int show_fps);
+void pal_bottom_ui_shutdown(void);
 void ps1_cd_set_boot_disc(int disc_num);
 void ps1_cd_set_disc(int disc_num);
 int  ps1_cd_get_disc(void);
