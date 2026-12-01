@@ -125,7 +125,10 @@ sdmc:/mgs1/mgs1_mc1.mcr
 
 ## Credits
 
-- **PS1 Decompilation & Symbol Research:** [FoxdieTeam/mgs_reversing](https://github.com/FoxdieTeam/mgs_reversing) and its contributors (including MrSapps, GirianSeed, teopiaz, acarrascosaa-star, and the `mgs_reversing` community) for decompiling *Metal Gear Solid: Integral* and documenting its overlay architecture and PSYQ SDK symbols.
+- **PS1 Decompilation & Symbol Research:** [FoxdieTeam/mgs_reversing](https://github.com/FoxdieTeam/mgs_reversing) and its contributors (including MrSapps, GirianSeed, teopiaz, acarrascosaa-star, and the `mgs_reversing` community). Used strictly as a reverse-engineering reference (no `mgs_reversing` source code is compiled into or redistributed with this project) for:
+  - Guest RAM symbol/address mappings, MTS task/thread structures, and PSYQ SDK / BIOS interrupt tables
+  - `STAGE.DIR` overlay layout and `FS_*` CD-ROM loading architecture
+  - Original subsystem behavior references (`libdg`, `movie`, `change`, `menu`, and stage post-FX) used to diagnose widescreen culling, HUD alignment, FMV DMA/MDEC timing, and Disc 1 ↔ Disc 2 swapping
 - **MIPS Lifter, Runtime Shims, & New 3DS Port:** [CheeserLPC](https://github.com/CheeserLPC)
 
 ---
@@ -133,5 +136,5 @@ sdmc:/mgs1/mgs1_mc1.mcr
 ## Licenses
 
 - **Original Game:** *Metal Gear Solid: Integral* © 1998, 1999 Konami Computer Entertainment Japan. No original game assets, binaries, or lifted game code are distributed in this repository.
-- **Upstream Decompilation Reference (`mgs_reversing`):** Used strictly as a reverse-engineering reference; see [LICENSE-MGS-REVERSING](LICENSE-MGS-REVERSING) for upstream author attribution and licensing status.
+- **Upstream Reference (`mgs_reversing`):** Referenced solely for symbols and behavior analysis above; `mgs_reversing` does not include a root license file and none of its source code is redistributed here.
 - **Recompilation Tooling, Runtime Shims, & 3DS PAL Layer (`tools/`, `runtime/`, `platform/3ds/`):** Licensed under the **MIT License** ([LICENSE](LICENSE)) by CheeserLPC.
