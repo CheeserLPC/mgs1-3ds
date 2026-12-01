@@ -811,6 +811,25 @@ void pal_bottom_ui_shutdown(void)
 
 int pal_disc_selector_run(void)
 {
+#ifdef MGS1_DISC3
+    load_disc_ui_assets(&sUiAssets, "sdmc:/mgs1/disc3.bin");
+
+    gfxSetDoubleBuffering(GFX_BOTTOM, false);
+    sUiBootDisc = 3;
+    sUiLastDisc = 3;
+    sUiMode = BOTTOM_MODE_BOOTING;
+    sUiLoadDots = 0;
+    sUiShowFps = false;
+    sUiFpsValid = false;
+    sUiPort = pal_pad_get_active_port();
+    sUiLastFrameTick = 0;
+    sUiLastTickCheck = 0;
+    sUiActive = true;
+
+    draw_ingame_full_ui();
+    gspWaitForVBlank();
+    return 3;
+#else
     bool avail[3] = { false, false, false };
     int avail_count = 0;
     int first_avail = 1;
@@ -949,4 +968,5 @@ int pal_disc_selector_run(void)
     gspWaitForVBlank();
 
     return sel;
+#endif
 }

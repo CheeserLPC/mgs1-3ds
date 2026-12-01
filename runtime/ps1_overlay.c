@@ -1,8 +1,28 @@
 #include "ps1_overlay.h"
 #include "ps1_mem.h"
 #include "ps1_pal_shim.h"
+#include "mgs_addrs.h"
 #include "overlay_registry.h"
 #include <string.h>
+
+extern Ps1RecompFunc ps1_active_recomp_lookup(uint32_t addr);
+extern const Ps1OverlayEntry ps1_vr_overlay_registry[] __attribute__((weak));
+extern const uint32_t ps1_vr_overlay_registry_count __attribute__((weak));
+
+#define VR_OVERLAY_LOAD_ADDR 0x800C11A0u
+
+static inline u32 active_overlay_load_addr(void) {
+    return (g_mgs_is_disc3 && ps1_vr_overlay_registry) ? VR_OVERLAY_LOAD_ADDR : PS1_OVERLAY_LOAD_ADDR;
+}
+
+static inline const Ps1OverlayEntry *active_overlay_registry(u32 *out_count) {
+    if (g_mgs_is_disc3 && ps1_vr_overlay_registry && &ps1_vr_overlay_registry_count) {
+        *out_count = ps1_vr_overlay_registry_count;
+        return ps1_vr_overlay_registry;
+    }
+    *out_count = ps1_overlay_registry_count;
+    return ps1_overlay_registry;
+}
 
 static const Ps1OverlayEntry *g_active_overlay = NULL;
 static u32 g_cached_head[4] = { 0u, 0u, 0u, 0u };
@@ -67,7 +87,8 @@ int ps1_overlay_detect(Ps1Cpu *cpu) {
         g_active_overlay = NULL;
         return 0;
     }
-    u32 phys = PS1_OVERLAY_LOAD_ADDR & PS1_RAM_MASK;
+    u32 load_addr = active_overlay_load_addr();
+    u32 phys = load_addr & PS1_RAM_MASK;
     if (phys + 16u > PS1_RAM_SIZE) {
         return 0;
     }
@@ -82,8 +103,10 @@ int ps1_overlay_detect(Ps1Cpu *cpu) {
         return 0;
     }
 
-    for (u32 i = 0; i < ps1_overlay_registry_count; i++) {
-        const Ps1OverlayEntry *e = &ps1_overlay_registry[i];
+    u32 reg_count = 0;
+    const Ps1OverlayEntry *reg = active_overlay_registry(&reg_count);
+    for (u32 i = 0; i < reg_count; i++) {
+        const Ps1OverlayEntry *e = &reg[i];
         if (memcmp(head, e->head_words, 16u) != 0) {
             continue;
         }
@@ -102,7 +125,7 @@ int ps1_overlay_detect(Ps1Cpu *cpu) {
     }
 
     pal_3ds_log("ps1_overlay: unknown overlay at 0x%08X head=%08X %08X %08X %08X\n",
-                 PS1_OVERLAY_LOAD_ADDR, head[0], head[1], head[2], head[3]);
+                 load_addr, head[0], head[1], head[2], head[3]);
     g_active_overlay = NULL;
     return 0;
 }
@@ -112,8 +135,10 @@ int ps1_overlay_activate_by_name(const char *name) {
         return 0;
     }
     memset(s_icache, 0, sizeof(s_icache));
-    for (u32 i = 0; i < ps1_overlay_registry_count; i++) {
-        const Ps1OverlayEntry *e = &ps1_overlay_registry[i];
+    u32 reg_count = 0;
+    const Ps1OverlayEntry *reg = active_overlay_registry(&reg_count);
+    for (u32 i = 0; i < reg_count; i++) {
+        const Ps1OverlayEntry *e = &reg[i];
         if (strcmp(e->name, name) == 0) {
             g_active_overlay = e;
             memcpy(g_cached_head, e->head_words, sizeof(g_cached_head));
@@ -140,12 +165,13 @@ void ps1_overlay_init(Ps1Cpu *cpu) {
 
 void ps1_overlay_dispatch(Ps1Cpu *cpu, u32 addr) {
     u32 norm = (addr & 0x1FFFFFFFu) | 0x80000000u;
+    u32 load_addr = active_overlay_load_addr();
 
     if (cpu && cpu->ram) {
-        const u32 *h = (const u32 *)(cpu->ram + (PS1_OVERLAY_LOAD_ADDR & PS1_RAM_MASK));
+        const u32 *h = (const u32 *)(cpu->ram + (load_addr & PS1_RAM_MASK));
         if (h[0] != g_cached_head[0] || h[1] != g_cached_head[1] ||
             h[2] != g_cached_head[2] || h[3] != g_cached_head[3] ||
-            (norm >= PS1_OVERLAY_LOAD_ADDR && !g_active_overlay && (h[0] != 0u || h[1] != 0u))) {
+            (norm >= load_addr && !g_active_overlay && (h[0] != 0u || h[1] != 0u))) {
             ps1_overlay_detect(cpu);
         }
     }
@@ -156,7 +182,7 @@ void ps1_overlay_dispatch(Ps1Cpu *cpu, u32 addr) {
         return;
     }
 
-    if (norm >= PS1_OVERLAY_LOAD_ADDR && g_active_overlay) {
+    if (norm >= load_addr && g_active_overlay) {
         Ps1RecompFunc ovl_fn = overlay_table_lookup(g_active_overlay, norm);
         if (ovl_fn) {
             ice->addr = norm;
@@ -166,7 +192,7 @@ void ps1_overlay_dispatch(Ps1Cpu *cpu, u32 addr) {
         }
     }
 
-    Ps1RecompFunc main_fn = ps1_recomp_lookup(addr);
+    Ps1RecompFunc main_fn = ps1_active_recomp_lookup(addr);
     if (main_fn) {
         ice->addr = norm;
         ice->fn = main_fn;

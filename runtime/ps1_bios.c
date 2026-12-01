@@ -1,5 +1,6 @@
 #include "ps1_mem.h"
 #include "ps1_pal_shim.h"
+#include "mgs_addrs.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -280,10 +281,10 @@ static void update_pad_buffers(Ps1Cpu *cpu) {
 
     /* MGS1 native MTS pad buffers: 0x800C14E0 (MTS_PAD_IN[2]) and 0x800C1480 (PAD_RECV_BUF[2]) */
     if (cpu && cpu->ram) {
-        u32 act_in   = 0x800C14E0u + (u32)active_port * 8u;
-        u32 act_recv = 0x800C1480u + (u32)active_port * 0x20u;
-        u32 off_in   = 0x800C14E0u + (u32)(1 - active_port) * 8u;
-        u32 off_recv = 0x800C1480u + (u32)(1 - active_port) * 0x20u;
+        u32 act_in   = MGS_ADDR_MTS_PAD_IN + (u32)active_port * 8u;
+        u32 act_recv = MGS_ADDR_MTS_PAD_RECV + (u32)active_port * 0x20u;
+        u32 off_in   = MGS_ADDR_MTS_PAD_IN + (u32)(1 - active_port) * 8u;
+        u32 off_recv = MGS_ADDR_MTS_PAD_RECV + (u32)(1 - active_port) * 0x20u;
 
         /* Active port: DualShock analog pad */
         ps1_w16(cpu, act_in + 0u, 2u);      /* flag = MTS_PAD_ANALOG */
@@ -344,7 +345,7 @@ static inline int ps1_irq_disabled(const Ps1Cpu *cpu) {
 void ps1_pump_audio(Ps1Cpu *cpu) {
     extern int g_ps1_cd_irq_depth;
     if (!cpu || !cpu->ram || g_bios.in_vbl || g_bios.in_audio || g_ps1_cd_irq_depth > 0 || g_ps1_dma_irq_depth > 0 || ps1_irq_disabled(cpu)) return;
-    u32 tcb1 = ps1_r32(cpu, 0x800C0C30u + 32u + 24u);
+    u32 tcb1 = ps1_r32(cpu, MGS_ADDR_MTS_TCB + 32u + 24u);
     u32 idx1 = tcb1 & 0xFFu;
     if ((tcb1 & 0xFF000000u) == 0xFF000000u && idx1 > 0u && idx1 < MAX_BIOS_THREADS &&
         g_bios.cur_thread == (int)idx1) {
@@ -423,7 +424,7 @@ void ps1_pump_vblank(Ps1Cpu *cpu) {
     ps1_dma_irq_dispatch(cpu);
     ps1_w32(cpu, 0x1F801070u, ps1_r32(cpu, 0x1F801070u) | 1u); /* I_STAT |= VBlank */
 
-    u32 vbl_cb = ps1_r32(cpu, 0x800AA09Cu);
+    u32 vbl_cb = ps1_r32(cpu, MGS_ADDR_IRQ_CB_TABLE);
     static int s_vbl_logs = 0;
     if (s_vbl_logs < 5 || g_bios.vblank_ticks == 50u || g_bios.vblank_ticks == 200u ||
         g_bios.vblank_ticks == 400u || g_bios.vblank_ticks == 700u || g_bios.vblank_ticks == 1000u ||
@@ -474,10 +475,10 @@ void ps1_pump_vblank(Ps1Cpu *cpu) {
         if (s_stale_vbls == 300u) {
             pal_3ds_log("[STALL vbl=%u] cur=%d prev=%08X next=%08X ra=%08X crit=%u act=%u rdy=%X cd_st=%02X\n",
                         g_bios.vblank_ticks, g_bios.cur_thread, prev_tcb, ps1_r32(cpu, 0x80000800u),
-                        cpu->r[31], g_bios.crit_depth, ps1_r32(cpu, 0x800C0DB0u),
-                        ps1_r32(cpu, 0x800C0DB4u), ps1_r8(cpu, 0x800A4144u));
+                        cpu->r[31], g_bios.crit_depth, ps1_r32(cpu, MGS_ADDR_MTS_ACT),
+                        ps1_r32(cpu, MGS_ADDR_MTS_RDY), ps1_r8(cpu, MGS_ADDR_CD_STATUS));
             for (u32 t = 0; t < 11u; t++) {
-                u32 base = 0x800C0C30u + t * 32u;
+                u32 base = MGS_ADDR_MTS_TCB + t * 32u;
                 u8 st = ps1_r8(cpu, base + 0u);
                 u32 tid = ps1_r32(cpu, base + 24u);
                 if (st != 0 || tid != 0) {
@@ -496,8 +497,8 @@ void ps1_pump_vblank(Ps1Cpu *cpu) {
     }
     pal_vsync_wait();
 
-    if (g_bios.vblank_ticks >= 5u && ps1_r8(cpu, 0x800A4144u) == 0u) {
-        ps1_w8(cpu, 0x800A4144u, 2u); /* CdlComplete */
+    if (g_bios.vblank_ticks >= 5u && ps1_r8(cpu, MGS_ADDR_CD_STATUS) == 0u) {
+        ps1_w8(cpu, MGS_ADDR_CD_STATUS, 2u); /* CdlComplete */
     }
 
     static u32 s_prev_str_st = 0;
@@ -507,17 +508,17 @@ void ps1_pump_vblank(Ps1Cpu *cpu) {
         s_str_logs++;
         pal_3ds_log("[STR vbl=%u] %u -> %u act=%u rdy=%X\n",
                     g_bios.vblank_ticks, s_prev_str_st, cur_str_st,
-                    ps1_r32(cpu, 0x800C0DB0u), ps1_r32(cpu, 0x800C0DB4u));
+                    ps1_r32(cpu, MGS_ADDR_MTS_ACT), ps1_r32(cpu, MGS_ADDR_MTS_RDY));
     }
     s_prev_str_st = cur_str_st;
 
     static int s_desync_logged = 0;
-    if (!s_desync_logged && ps1_r8(cpu, 0x800C0C30u + 3u * 32u) == 4u &&
+    if (!s_desync_logged && ps1_r8(cpu, MGS_ADDR_MTS_TCB + 3u * 32u) == 4u &&
         g_bios.threads[3].active && g_bios.threads[3].mips_regs[31] == 0x800897F4u) {
         s_desync_logged = 1;
         pal_3ds_log("[DESYNC vbl=%u] M[3].st=4 at 800897F4! cur=%d act=%u rdy=%X next=%08X\n",
                     g_bios.vblank_ticks, g_bios.cur_thread,
-                    ps1_r32(cpu, 0x800C0DB0u), ps1_r32(cpu, 0x800C0DB4u),
+                    ps1_r32(cpu, MGS_ADDR_MTS_ACT), ps1_r32(cpu, MGS_ADDR_MTS_RDY),
                     ps1_r32(cpu, 0x80000800u));
     }
 
@@ -541,16 +542,16 @@ void ps1_pump_vblank(Ps1Cpu *cpu) {
             ps1_switch_fiber(cpu, g_bios.cur_thread, (int)next_idx);
         }
     } else if (g_bios.cur_thread == 2) {
-        u32 act = ps1_r32(cpu, 0x800C0DB0u);
-        u32 rdy = ps1_r32(cpu, 0x800C0DB4u) & 0x7FFu;
+        u32 act = ps1_r32(cpu, MGS_ADDR_MTS_ACT);
+        u32 rdy = ps1_r32(cpu, MGS_ADDR_MTS_RDY) & 0x7FFu;
         if (act >= 11u && rdy != 0u) {
             for (u32 t = 0; t < 11u; t++) {
                 if (rdy & (1u << t)) { act = t; break; }
             }
-            ps1_w32(cpu, 0x800C0DB0u, act);
+            ps1_w32(cpu, MGS_ADDR_MTS_ACT, act);
         }
         if (act < 11u) {
-            u32 tid = ps1_r32(cpu, 0x800C0C30u + act * 32u + 24u);
+            u32 tid = ps1_r32(cpu, MGS_ADDR_MTS_TCB + act * 32u + 24u);
             u32 next_idx = tid & 0xFFu;
             if (next_idx > 0 && next_idx < MAX_BIOS_THREADS && g_bios.threads[next_idx].active && (int)next_idx != g_bios.cur_thread) {
                 ps1_w32(cpu, 0x80000800u, 0x80001000u + next_idx * 0xC0u);
@@ -1148,7 +1149,7 @@ void ps1_bios_b0(Ps1Cpu *cpu) {
                 s_c0++;
                 pal_3ds_log("[ChangeTh 0] cur=%d a0=0x%08X ra=0x%08X act=%u rdy=0x%X\n",
                              g_bios.cur_thread, cpu->r[4], cpu->r[31],
-                             ps1_r32(cpu, 0x800C0DB0u), ps1_r32(cpu, 0x800C0DB4u));
+                             ps1_r32(cpu, MGS_ADDR_MTS_ACT), ps1_r32(cpu, MGS_ADDR_MTS_RDY));
             }
         }
         if (idx > 0 && idx < MAX_BIOS_THREADS && g_bios.threads[idx].active && (int)idx != g_bios.cur_thread) {

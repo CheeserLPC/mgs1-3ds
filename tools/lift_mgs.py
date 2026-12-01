@@ -100,7 +100,8 @@ def reads_gpr(w: int, reg: int) -> bool:
 
 
 class MipsLifter:
-    def __init__(self, exe_bytes: bytes):
+    def __init__(self, exe_bytes: bytes, prefix: str = ""):
+        self.prefix = prefix
         self.exe = exe_bytes
         magic = exe_bytes[:8]
         if magic != b"PS-X EXE":
@@ -379,7 +380,7 @@ class MipsLifter:
                 if fstart <= t < fend:
                     labels.add(t)
 
-        lines: list[str] = [f"void sub_{fstart:08X}(Ps1Cpu *cpu) {{"]
+        lines: list[str] = [f"void {self.prefix}sub_{fstart:08X}(Ps1Cpu *cpu) {{"]
         addr = fstart
         while addr < fend:
             if addr in labels:
@@ -403,7 +404,7 @@ class MipsLifter:
                         lines.append(f"    goto L_{t:08X};")
                     elif t in func_set:
                         lines.append(f"    {delay_c}")
-                        lines.append(f"    sub_{t:08X}(cpu); return;")
+                        lines.append(f"    {self.prefix}sub_{t:08X}(cpu); return;")
                     else:
                         lines.append(f"    {delay_c}")
                         lines.append(f"    ps1_call_indirect(cpu, 0x{t:08X}u); return;")
@@ -412,7 +413,7 @@ class MipsLifter:
                     lines.append(f"    cpu->r[31] = 0x{addr + 8:08X}u;")
                     lines.append(f"    {delay_c}")
                     if t in func_set:
-                        lines.append(f"    sub_{t:08X}(cpu);")
+                        lines.append(f"    {self.prefix}sub_{t:08X}(cpu);")
                     else:
                         lines.append(f"    ps1_call_indirect(cpu, 0x{t:08X}u);")
                 elif op == 0 and fn == 8:  # jr
@@ -476,7 +477,7 @@ class MipsLifter:
                     if fstart <= t < fend:
                         lines.append(f"      if (_c) goto L_{t:08X};")
                     elif t in func_set:
-                        lines.append(f"      if (_c) {{ sub_{t:08X}(cpu); return; }}")
+                        lines.append(f"      if (_c) {{ {self.prefix}sub_{t:08X}(cpu); return; }}")
                     else:
                         lines.append(f"      if (_c) {{ ps1_call_indirect(cpu, 0x{t:08X}u); return; }}")
                     lines.append("    }")
@@ -489,7 +490,7 @@ class MipsLifter:
                         lines.append(f"    goto L_{delay_addr + 4:08X};")
                         labels.add(delay_addr + 4)
                     elif fend in func_set:
-                        lines.append(f"    sub_{fend:08X}(cpu); return;")
+                        lines.append(f"    {self.prefix}sub_{fend:08X}(cpu); return;")
                     else:
                         lines.append(f"    ps1_call_indirect(cpu, 0x{fend:08X}u); return;")
                     lines.append(f"L_{delay_addr:08X}_skip: ;")
@@ -518,7 +519,7 @@ class MipsLifter:
             addr += 4
 
         if fend in func_set:
-            lines.append(f"    sub_{fend:08X}(cpu);")
+            lines.append(f"    {self.prefix}sub_{fend:08X}(cpu);")
         lines.append("}")
         return "\n".join(lines)
 
@@ -528,30 +529,32 @@ def write_outputs(lifter: MipsLifter, ranges: list[tuple[int, int]], data_ptrs: 
     func_set = {s for s, _ in ranges}
     generated_files: list[Path] = []
 
+    pfx = lifter.prefix
+    guard = f"{pfx.upper()}RECOMP_FUNCS_H"
+    hdr_name = f"{pfx}recomp_funcs.h"
+
     # 1. recomp_funcs.h
     header_lines = [
-        "#ifndef RECOMP_FUNCS_H",
-        "#define RECOMP_FUNCS_H",
+        f"#ifndef {guard}",
+        f"#define {guard}",
         "",
         "#include <stdint.h>",
         '#include "ps1_cpu.h"',
         '#include "ps1_mem.h"',
         "",
-        f"#define PS1_EXE_ENTRY_PC 0x{lifter.entry_pc:08X}u",
-        f"#define PS1_EXE_LOAD_ADDR 0x{lifter.t_addr:08X}u",
-        f"#define PS1_EXE_TEXT_SIZE 0x{lifter.t_size:08X}u",
-        f"#define PS1_EXE_SP_INIT 0x{(lifter.sp_base + lifter.sp_off):08X}u",
+        f"#define {pfx.upper()}PS1_EXE_ENTRY_PC 0x{lifter.entry_pc:08X}u",
+        f"#define {pfx.upper()}PS1_EXE_LOAD_ADDR 0x{lifter.t_addr:08X}u",
+        f"#define {pfx.upper()}PS1_EXE_TEXT_SIZE 0x{lifter.t_size:08X}u",
+        f"#define {pfx.upper()}PS1_EXE_SP_INIT 0x{(lifter.sp_base + lifter.sp_off):08X}u",
         "",
+        "#ifndef PS1_RECOMP_TYPES_DEFINED",
+        "#define PS1_RECOMP_TYPES_DEFINED",
         "typedef void (*Ps1RecompFunc)(Ps1Cpu *cpu);",
         "",
         "typedef struct {",
         "    uint32_t addr;",
         "    Ps1RecompFunc func;",
         "} Ps1FuncEntry;",
-        "",
-        "extern const Ps1FuncEntry ps1_recomp_table[];",
-        "extern const uint32_t ps1_recomp_table_count;",
-        "Ps1RecompFunc ps1_recomp_lookup(uint32_t addr);",
         "",
         "static inline uint32_t ps1_lwl(Ps1Cpu *cpu, uint32_t addr, uint32_t cur) {",
         "    uint32_t word = ps1_r32(cpu, addr & ~3u);",
@@ -580,13 +583,18 @@ def write_outputs(lifter: MipsLifter, ranges: list[tuple[int, int]], data_ptrs: 
         "    uint32_t shift = (addr & 3u) * 8u;",
         "    ps1_w32(cpu, aligned, (word & ((1u << shift) - 1u)) | (val << shift));",
         "}",
+        "#endif /* PS1_RECOMP_TYPES_DEFINED */",
+        "",
+        f"extern const Ps1FuncEntry ps1_{pfx}recomp_table[];",
+        f"extern const uint32_t ps1_{pfx}recomp_table_count;",
+        f"Ps1RecompFunc ps1_{pfx}recomp_lookup(uint32_t addr);",
         "",
     ]
     for s, _ in ranges:
-        header_lines.append(f"void sub_{s:08X}(Ps1Cpu *cpu);")
+        header_lines.append(f"void {pfx}sub_{s:08X}(Ps1Cpu *cpu);")
     header_lines.append("")
-    header_lines.append("#endif /* RECOMP_FUNCS_H */")
-    header_path = out_dir / "recomp_funcs.h"
+    header_lines.append(f"#endif /* {guard} */")
+    header_path = out_dir / hdr_name
     header_path.write_text("\n".join(header_lines) + "\n", encoding="utf-8")
     generated_files.append(header_path)
 
@@ -596,7 +604,7 @@ def write_outputs(lifter: MipsLifter, ranges: list[tuple[int, int]], data_ptrs: 
         file_idx = chunk_idx // FUNCS_PER_CHUNK
         c_lines = [
             "/* Auto-generated by tools/lift_mgs.py - DO NOT EDIT */",
-            '#include "recomp_funcs.h"',
+            f'#include "{hdr_name}"',
             "",
         ]
         for s, e in chunk:
@@ -609,25 +617,25 @@ def write_outputs(lifter: MipsLifter, ranges: list[tuple[int, int]], data_ptrs: 
     # 3. dispatch_table.c
     disp_lines = [
         "/* Auto-generated by tools/lift_mgs.py - DO NOT EDIT */",
-        '#include "recomp_funcs.h"',
+        f'#include "{hdr_name}"',
         "",
-        "const Ps1FuncEntry ps1_recomp_table[] = {",
+        f"const Ps1FuncEntry ps1_{pfx}recomp_table[] = {{",
     ]
     for s, _ in ranges:
-        disp_lines.append(f"    {{ 0x{s:08X}u, sub_{s:08X} }},")
+        disp_lines.append(f"    {{ 0x{s:08X}u, {pfx}sub_{s:08X} }},")
     disp_lines.extend([
         "};",
         "",
-        f"const uint32_t ps1_recomp_table_count = {len(ranges)}u;",
+        f"const uint32_t ps1_{pfx}recomp_table_count = {len(ranges)}u;",
         "",
-        "Ps1RecompFunc ps1_recomp_lookup(uint32_t addr) {",
+        f"Ps1RecompFunc ps1_{pfx}recomp_lookup(uint32_t addr) {{",
         "    uint32_t norm = (addr & 0x1FFFFFFFu) | 0x80000000u;",
         "    uint32_t lo = 0;",
-        "    uint32_t hi = ps1_recomp_table_count;",
+        f"    uint32_t hi = ps1_{pfx}recomp_table_count;",
         "    while (lo < hi) {",
         "        uint32_t mid = lo + ((hi - lo) >> 1);",
-        "        uint32_t maddr = ps1_recomp_table[mid].addr;",
-        "        if (maddr == norm) return ps1_recomp_table[mid].func;",
+        f"        uint32_t maddr = ps1_{pfx}recomp_table[mid].addr;",
+        f"        if (maddr == norm) return ps1_{pfx}recomp_table[mid].func;",
         "        if (maddr < norm) lo = mid + 1u;",
         "        else hi = mid;",
         "    }",
@@ -642,13 +650,20 @@ def write_outputs(lifter: MipsLifter, ranges: list[tuple[int, int]], data_ptrs: 
 
 
 def main() -> int:
+    global TEXT_START, TEXT_END
     parser = argparse.ArgumentParser(description="Lift SLPM_862.47 MIPS R3000A code to C.")
     parser.add_argument("--exe", type=Path, default=Path("assets/disc1/SLPM_862.47"))
     parser.add_argument("--out", type=Path, default=Path("src/recomp"))
+    parser.add_argument("--text-start", type=lambda s: int(s, 0), default=TEXT_START)
+    parser.add_argument("--text-end", type=lambda s: int(s, 0), default=TEXT_END)
+    parser.add_argument("--prefix", type=str, default="")
     args = parser.parse_args()
 
+    TEXT_START = args.text_start
+    TEXT_END = args.text_end
+
     exe_bytes = args.exe.read_bytes()
-    lifter = MipsLifter(exe_bytes)
+    lifter = MipsLifter(exe_bytes, prefix=args.prefix)
     ranges, data_ptrs = lifter.discover_functions()
     files = write_outputs(lifter, ranges, data_ptrs, args.out)
 

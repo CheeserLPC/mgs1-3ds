@@ -1,10 +1,23 @@
 #include "ps1_mem.h"
 #include "ps1_overlay.h"
 #include "ps1_pal_shim.h"
+#include "mgs_addrs.h"
 #include "recomp_funcs.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
+int g_mgs_is_disc3 = 0;
+
+/* Optional Disc 3 (VR-Disc) lifted dispatch lookup */
+extern Ps1RecompFunc ps1_vr_recomp_lookup(uint32_t addr) __attribute__((weak));
+
+Ps1RecompFunc ps1_active_recomp_lookup(uint32_t addr) {
+    if (g_mgs_is_disc3 && ps1_vr_recomp_lookup) {
+        return ps1_vr_recomp_lookup(addr);
+    }
+    return ps1_recomp_lookup(addr);
+}
 
 static Ps1DispatchFn g_dispatch_fn = NULL;
 
@@ -17,7 +30,7 @@ void ps1_recomp_dispatch(Ps1Cpu *cpu, u32 addr) {
         g_dispatch_fn(cpu, addr);
         return;
     }
-    Ps1RecompFunc fn = ps1_recomp_lookup(addr);
+    Ps1RecompFunc fn = ps1_active_recomp_lookup(addr);
     if (fn) {
         fn(cpu);
         return;
@@ -27,7 +40,7 @@ void ps1_recomp_dispatch(Ps1Cpu *cpu, u32 addr) {
 }
 
 void ps1_recomp_entry(Ps1Cpu *cpu) {
-    Ps1RecompFunc fn = ps1_recomp_lookup(cpu->pc);
+    Ps1RecompFunc fn = ps1_active_recomp_lookup(cpu->pc);
     if (fn) {
         fn(cpu);
     } else {
@@ -37,7 +50,7 @@ void ps1_recomp_entry(Ps1Cpu *cpu) {
 
 void ps1_call_indirect(Ps1Cpu *cpu, u32 addr) {
     if (__builtin_expect(g_ps1_has_pending_ot, 0) &&
-        cpu->r[31] == 0x80014FDCu && cpu->r[18] <= 7u) {
+        cpu->r[31] == MGS_ADDR_GV_EXEC_RA && cpu->r[18] <= 7u) {
         ps1_mmio_flush_pending_ot(cpu);
     }
     u32 phys = addr & 0x1FFFFFFFu;
@@ -68,6 +81,8 @@ void ps1_call_indirect(Ps1Cpu *cpu, u32 addr) {
 /* Optional embedded PS-X EXE symbols (bin2s) */
 extern const u8 SLPM_862_47[] __attribute__((weak));
 extern const u8 SLPM_862_47_end[] __attribute__((weak));
+extern const u8 SLPM_862_49[] __attribute__((weak));
+extern const u8 SLPM_862_49_end[] __attribute__((weak));
 
 static int load_psx_exe_bytes(Ps1Cpu *cpu, const u8 *buf, size_t len) {
     if (len < 2048u || memcmp(buf, "PS-X EXE", 8) != 0) {
@@ -100,23 +115,32 @@ static int load_psx_exe_bytes(Ps1Cpu *cpu, const u8 *buf, size_t len) {
 }
 
 static int load_slpm_exe(Ps1Cpu *cpu) {
-    const u8 *emb_start = &SLPM_862_47[0];
-    const u8 *emb_end   = &SLPM_862_47_end[0];
+    const u8 *emb_start = g_mgs_is_disc3 ? &SLPM_862_49[0] : &SLPM_862_47[0];
+    const u8 *emb_end   = g_mgs_is_disc3 ? &SLPM_862_49_end[0] : &SLPM_862_47_end[0];
+    const char *exe_name = g_mgs_is_disc3 ? "SLPM_862.49" : "SLPM_862.47";
     if (emb_start && emb_end && emb_end > emb_start) {
         size_t sz = (size_t)(emb_end - emb_start);
         if (load_psx_exe_bytes(cpu, emb_start, sz) == 0) {
-            pal_3ds_log("Loaded embedded SLPM_862.47 (%u bytes)\n", (unsigned)sz);
+            pal_3ds_log("Loaded embedded %s (%u bytes)\n", exe_name, (unsigned)sz);
             return 0;
         }
     }
 
-    static const char *const paths[] = {
+    static const char *const paths_d12[] = {
         "romfs:/SLPM_862.47",
         "sdmc:/mgs1/SLPM_862.47",
         "sdmc:/SLPM_862.47",
         "SLPM_862.47",
     };
-    for (size_t i = 0; i < sizeof(paths) / sizeof(paths[0]); i++) {
+    static const char *const paths_d3[] = {
+        "romfs:/SLPM_862.49",
+        "sdmc:/mgs1/SLPM_862.49",
+        "sdmc:/SLPM_862.49",
+        "SLPM_862.49",
+    };
+    const char *const *paths = g_mgs_is_disc3 ? paths_d3 : paths_d12;
+    size_t npaths = 4u;
+    for (size_t i = 0; i < npaths; i++) {
         FILE *f = fopen(paths[i], "rb");
         if (!f) continue;
         fseek(f, 0, SEEK_END);
@@ -155,6 +179,8 @@ int main(int argc, char **argv) {
         return -1;
     }
 
+    g_mgs_is_disc3 = (ps1_cd_get_disc() == 3 && ps1_vr_recomp_lookup != NULL) ? 1 : 0;
+
     ps1_mmio_init(&cpu);
     ps1_bios_init(&cpu);
     pal_gfx_init();
@@ -173,7 +199,7 @@ int main(int argc, char **argv) {
                  cpu.pc, cpu.r[28], cpu.r[29]);
 
     /* Seed CD_status = CdlComplete (2) so initial CdControlF doesn't spin before first command */
-    ps1_w8(&cpu, 0x800A4144u, 2u);
+    ps1_w8(&cpu, MGS_ADDR_CD_STATUS, 2u);
 
     ps1_recomp_entry(&cpu);
 

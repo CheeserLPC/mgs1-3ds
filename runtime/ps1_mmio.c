@@ -1,5 +1,6 @@
 #include "ps1_mem.h"
 #include "ps1_pal_shim.h"
+#include "mgs_addrs.h"
 #ifdef __3DS__
 #include <3ds.h>
 #endif
@@ -210,7 +211,7 @@ void ps1_dma_irq_dispatch(Ps1Cpu *cpu) {
     int guard = 0;
     while ((g_mmio.i_stat & (1u << 3)) && (g_mmio.i_mask & (1u << 3)) && guard++ < 8) {
         g_mmio.i_stat &= ~(1u << 3);
-        u32 dma_cb = ps1_r32(cpu, 0x800AA09Cu + 12u);
+        u32 dma_cb = ps1_r32(cpu, MGS_ADDR_IRQ_CB_TABLE + 12u);
         if (dma_cb >= 0x80010000u && dma_cb < 0x80200000u) {
             u32 saved_r[32];
             memcpy(saved_r, cpu->r, sizeof(saved_r));
@@ -437,7 +438,7 @@ static void cd_fire_irq(Ps1Cpu *cpu, u8 irq_type) {
     g_mmio.i_stat |= (1u << 2); /* IRQ2: CD-ROM */
     u8 irq_bit = (irq_type >= 1u && irq_type <= 5u) ? (u8)(1u << (irq_type - 1u)) : 0x1Fu;
     if ((g_mmio.i_mask & (1u << 2)) && (g_mmio.cd_irq_enable & irq_bit)) {
-        u32 cd_cb = ps1_r32(cpu, 0x800AA09Cu + 8u);
+        u32 cd_cb = ps1_r32(cpu, MGS_ADDR_IRQ_CB_TABLE + 8u);
         if (cd_cb >= 0x80010000u && cd_cb < 0x80200000u) {
             if (g_ps1_cd_irq_depth < 4) {
                 extern u32 ps1_bios_get_crit(void);
@@ -844,7 +845,7 @@ void ps1_cd_tick(Ps1Cpu *cpu) {
         g_mmio.cd_resp_len = 1;
         g_mmio.cd_resp[0] = 0x02u;
         cd_fire_irq(cpu, 0x02u); /* INT2: complete */
-        ps1_w8(cpu, 0x800A4144u, 2u); /* CdlComplete fail-safe */
+        ps1_w8(cpu, MGS_ADDR_CD_STATUS, 2u); /* CdlComplete fail-safe */
     }
 
     if (s_cd_read_is_stream && !(g_mmio.cd_mode & 0x08u)) {
@@ -898,7 +899,7 @@ void ps1_spu_tick(Ps1Cpu *cpu) {
         return;
     }
     g_mmio.i_stat &= ~(1u << 9);
-    u32 spu_cb = ps1_r32(cpu, 0x800AA09Cu + 36u);
+    u32 spu_cb = ps1_r32(cpu, MGS_ADDR_IRQ_CB_TABLE + 36u);
     if (spu_cb >= 0x80010000u && spu_cb < 0x80200000u) {
         ps1_call_indirect(cpu, spu_cb);
     }
@@ -1319,7 +1320,7 @@ void ps1_mmio_write(Ps1Cpu *cpu, u32 phys_addr, u32 val, int size) {
                     g_mmio.cd_resp_len = 1;
                     g_mmio.cd_resp[0] = 0x02u;
                     cd_fire_irq(cpu, 0x02u); /* INT2: complete */
-                    ps1_w8(cpu, 0x800A4144u, 2u); /* CdlComplete fail-safe */
+                    ps1_w8(cpu, MGS_ADDR_CD_STATUS, 2u); /* CdlComplete fail-safe */
                 }
             }
         }
