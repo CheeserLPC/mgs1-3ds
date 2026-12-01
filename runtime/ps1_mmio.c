@@ -37,6 +37,7 @@ __attribute__((weak)) u16 pal_pad_read(int port) {
     return 0xFFFFu; /* PS1 active-low: all buttons released */
 }
 __attribute__((weak)) int pal_pad_get_active_port(void) { return 0; }
+__attribute__((weak)) void pal_bottom_draw_disc_button(int disc_num) { (void)disc_num; }
 __attribute__((weak)) void pal_vsync_wait(void) {}
 __attribute__((weak)) void pal_audio_init(void) {}
 __attribute__((weak)) void pal_audio_pump(void) {}
@@ -144,8 +145,21 @@ void ps1_mmio_flush_pending_ot(Ps1Cpu *cpu) {
 static u32 s_ot_count = 0;
 static u8  s_cd_read_is_stream = 0;
 static int s_str_sector_halves = 0;
+static int s_boot_disc_num = 1;
+static int s_cd_nop_after_stop = 0;
+static int s_cd_shell_open_polls = 0;
 int g_ps1_dma_irq_depth = 0;
 extern int g_ps1_cd_irq_depth;
+
+void ps1_cd_set_boot_disc(int disc_num) {
+    if (disc_num >= 1 && disc_num <= 3) {
+        s_boot_disc_num = disc_num;
+    }
+}
+
+int ps1_cd_get_disc(void) {
+    return (g_mmio.cd_disc_num >= 1 && g_mmio.cd_disc_num <= 3) ? g_mmio.cd_disc_num : s_boot_disc_num;
+}
 
 void ps1_mmio_init(Ps1Cpu *cpu) {
     (void)cpu;
@@ -154,10 +168,12 @@ void ps1_mmio_init(Ps1Cpu *cpu) {
     s_pending_ot_madr = 0;
     s_cd_read_is_stream = 0;
     s_str_sector_halves = 0;
+    s_cd_nop_after_stop = 0;
+    s_cd_shell_open_polls = 0;
     g_ps1_dma_irq_depth = 0;
     g_mmio.dpcr = 0x07654321u;
     g_mmio.sio_pad_cache = 0xFFFFu;
-    g_mmio.cd_disc_num = 1;
+    g_mmio.cd_disc_num = s_boot_disc_num;
 }
 
 static void dicr_recompute_master(int fire_istat) {
@@ -648,6 +664,37 @@ void ps1_cd_set_disc(int disc_num) {
 #endif
 }
 
+static int cd_disc_file_exists(int disc_num) {
+    if (disc_num < 1 || disc_num > 3) return 0;
+    char path[64];
+    snprintf(path, sizeof(path), "sdmc:/mgs1/disc%d.bin", disc_num);
+    FILE *f = fopen(path, "rb");
+    if (f) {
+        fclose(f);
+        return 1;
+    }
+    return 0;
+}
+
+void ps1_cd_trigger_lid_swap(int disc_num) {
+    if (disc_num < 1 || disc_num > 3) return;
+    ps1_cd_set_disc(disc_num);
+    s_cd_nop_after_stop = 0;
+    s_cd_shell_open_polls = 4; /* CdControlB retries 4 times on CdlStatShellOpen */
+    pal_bottom_draw_disc_button(disc_num);
+}
+
+void ps1_cd_cycle_disc(void) {
+    int cur = ps1_cd_get_disc();
+    for (int step = 1; step <= 3; step++) {
+        int cand = ((cur - 1 + step) % 3) + 1;
+        if (cand != cur && cd_disc_file_exists(cand)) {
+            ps1_cd_trigger_lid_swap(cand);
+            return;
+        }
+    }
+}
+
 static int cd_read_next_sector(Ps1Cpu *cpu) {
     u32 cur_lba = g_mmio.cd_lba;
 #ifdef __3DS__
@@ -885,7 +932,28 @@ static void cd_exec_cmd(Ps1Cpu *cpu, u8 cmd) {
     g_mmio.cd_resp_len = 1;
     g_mmio.cd_resp[0] = 0x02u; /* Motor on, no error */
 
+    if (cmd != 0x01u) {
+        s_cd_nop_after_stop = 0;
+    }
+
     switch (cmd) {
+    case 0x01u: /* CdlNop */
+        if (s_cd_shell_open_polls > 0) {
+            s_cd_shell_open_polls--;
+            g_mmio.cd_resp[0] = 0x10u; /* CdlStatShellOpen */
+        } else {
+            s_cd_nop_after_stop++;
+            if (s_cd_nop_after_stop == 15) {
+                int target = (g_mmio.cd_disc_num == 1) ? 2 : 1;
+                if (cd_disc_file_exists(target)) {
+                    ps1_cd_set_disc(target);
+                    pal_bottom_draw_disc_button(target);
+                    g_mmio.cd_resp[0] = 0x10u; /* CdlStatShellOpen (attempt 1 of 4) */
+                    s_cd_shell_open_polls = 3; /* remaining 3 retries inside CdControlB */
+                }
+            }
+        }
+        break;
     case 0x02u: /* CdlSetloc */
         s_str_sector_halves = 0;
         if (g_mmio.cd_xa_active) {
@@ -910,6 +978,14 @@ static void cd_exec_cmd(Ps1Cpu *cpu, u8 cmd) {
         cd_fire_irq(cpu, 0x03u);
         return;
     case 0x08u: /* CdlStop */
+        s_cd_nop_after_stop = 1;
+        g_mmio.cd_reading = 0;
+        s_str_sector_halves = 0;
+        if (g_mmio.cd_xa_active) {
+            pal_audio_xa_stop();
+            g_mmio.cd_xa_active = 0;
+        }
+        break;
     case 0x09u: /* CdlPause */
         g_mmio.cd_reading = 0;
         s_str_sector_halves = 0;
