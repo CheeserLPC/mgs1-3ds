@@ -349,9 +349,11 @@ def patch_recomp_16(path: Path) -> str:
     return "recomp_16.c: patched"
 
 
-def patch_fog_overlay(path: Path) -> str:
+def patch_fog_overlay(path: Path, optional: bool = False) -> str:
     text = path.read_text(encoding="utf-8")
     if "ps1_gte_exec(cpu, 0x4A280030u);\n" not in text:
+        if optional:
+            return f"overlays/{path.name}: skipped (deduped to shared)"
         raise RuntimeError(f"{path.name}: FogBoundChanl marker not found")
     text, changed = widen_gte_functions(text, "3")
     if changed:
@@ -359,6 +361,8 @@ def patch_fog_overlay(path: Path) -> str:
         return f"overlays/{path.name}: patched"
     if "(int32_t)cpu->r[3] < (-200)" in text:
         return f"overlays/{path.name}: already patched"
+    if optional:
+        return f"overlays/{path.name}: no fog frustum"
     raise RuntimeError(f"{path.name}: expected frustum bounds not found")
 
 
@@ -434,7 +438,30 @@ def main() -> int:
         patch_ovl_title(ovl_dir / "ovl_title.c"),
     ]
     for name in FOG_OVERLAYS:
-        logs.append(patch_fog_overlay(ovl_dir / name))
+        logs.append(patch_fog_overlay(ovl_dir / name, optional=True))
+    for sh_path in sorted(ovl_dir.glob("ovl_shared_*.c")):
+        msg = patch_fog_overlay(sh_path, optional=True)
+        if "patched" in msg:
+            logs.append(msg)
+
+    # Also widen DG_Bound horizontal/vertical culling in Disc 3 (SLPM_862.49) if present
+    d3_r01 = rdir.parent / "recomp_disc3" / "recomp_01.c"
+    if d3_r01.exists():
+        txt = d3_r01.read_text(encoding="utf-8")
+        if "< 321 ? 1u : 0u)" not in txt:
+            repls = {
+                "< 161 ? 1u : 0u)": "< 321 ? 1u : 0u)",
+                "< (-160) ? 1u : 0u)": "< (-320) ? 1u : 0u)",
+                "< 113 ? 1u : 0u)": "< 161 ? 1u : 0u)",
+                "< (-112) ? 1u : 0u)": "< (-160) ? 1u : 0u)",
+            }
+            pat = re.compile("|".join(re.escape(k) for k in repls))
+            new_txt = pat.sub(lambda m: repls[m.group(0)], txt)
+            if new_txt != txt:
+                d3_r01.write_text(new_txt, encoding="utf-8")
+                logs.append("recomp_disc3/recomp_01.c: widened culling to [-320..320]")
+        else:
+            logs.append("recomp_disc3/recomp_01.c: already patched")
 
     for line in logs:
         print(" ", line)

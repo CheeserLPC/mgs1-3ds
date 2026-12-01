@@ -183,18 +183,18 @@ def c_ident(name: str) -> str:
     return "".join(ch if (ch.isalnum() or ch == "_") else "_" for ch in name)
 
 
-_SUB_RE = re.compile(r"\bsub_[0-9A-F]{8}\b")
+_SUB_CALL_RE = re.compile(r"\bsub_([0-9A-F]{8})\(cpu\)")
 _LBL_RE = re.compile(r"\bL_[0-9A-F]{8}\b")
 
 
-def normalize_self_contained_body(fn_code: str) -> str | None:
-    """Return a canonical body string if fn_code has no calls to other overlay-local sub_ funcs."""
+def normalize_dedup_body(fn_code: str) -> tuple[str | None, str]:
+    """Return (canonical_key, dispatch_rewritten_body) so ANY identical overlay func can deduplicate."""
     nl = fn_code.find("\n")
     if nl < 0:
-        return None
+        return None, ""
     body = fn_code[nl + 1 :]
-    if _SUB_RE.search(body):
-        return None
+    # Rewrite overlay-local calls to ps1_overlay_dispatch so shared functions work from any overlay
+    rewritten = _SUB_CALL_RE.sub(r"ps1_overlay_dispatch(cpu, 0x\1u)", body)
     # Canonicalize local labels so identical functions at different addresses deduplicate
     lbl_map: dict[str, str] = {}
     def _rep(m: re.Match) -> str:
@@ -202,7 +202,7 @@ def normalize_self_contained_body(fn_code: str) -> str | None:
         if k not in lbl_map:
             lbl_map[k] = f"L_{len(lbl_map)}"
         return lbl_map[k]
-    return _LBL_RE.sub(_rep, body)
+    return _LBL_RE.sub(_rep, rewritten), rewritten
 
 
 def lift_overlay_in_memory(stage: str, ovl_bytes: bytes) -> dict:
@@ -211,11 +211,11 @@ def lift_overlay_in_memory(stage: str, ovl_bytes: bytes) -> dict:
     ranges, data_ptrs, text_start, text_end = lifter.discover_overlay_functions()
     func_set = {s for s, _ in ranges}
 
-    funcs: list[tuple[int, str, str | None]] = []
+    funcs: list[tuple[int, str, str | None, str]] = []
     for s, e in ranges:
         fn_code = lifter.lift_function(s, e, func_set, data_ptrs)
-        norm = normalize_self_contained_body(fn_code)
-        funcs.append((s, fn_code, norm))
+        norm, rewritten = normalize_dedup_body(fn_code)
+        funcs.append((s, fn_code, norm, rewritten))
 
     crc32 = zlib.crc32(ovl_bytes) & 0xFFFFFFFF
     head_words = list(struct.unpack_from("<4I", lifter.image, 0)) if len(lifter.image) >= 16 else [0, 0, 0, 0]
@@ -240,15 +240,15 @@ def write_overlays_dedup(results: list[dict], out_dir: Path, prefix: str = "") -
     hdr_name = f"{prefix}recomp_funcs.h"
     sh_hdr_name = f"{prefix}ovl_shared.h"
 
-    # Count occurrences of each normalized self-contained body
+    # Count occurrences of each normalized body
     body_counts: dict[str, int] = {}
     body_sample: dict[str, str] = {}
     for r in results:
-        for _, fn_code, norm in r["funcs"]:
+        for _, _, norm, rewritten in r["funcs"]:
             if norm is not None:
                 body_counts[norm] = body_counts.get(norm, 0) + 1
                 if norm not in body_sample:
-                    body_sample[norm] = fn_code
+                    body_sample[norm] = rewritten
 
     # Assign shared symbol names to bodies appearing >= 2 times
     shared_map: dict[str, str] = {}
@@ -257,9 +257,7 @@ def write_overlays_dedup(results: list[dict], out_dir: Path, prefix: str = "") -
         if cnt >= 2:
             sh_name = f"{prefix}ovl_sh_{len(shared_list):05d}"
             shared_map[norm] = sh_name
-            fn_code = body_sample[norm]
-            nl = fn_code.find("\n")
-            sh_code = f"void {sh_name}(Ps1Cpu *cpu) {{\n" + fn_code[nl + 1 :]
+            sh_code = f"void {sh_name}(Ps1Cpu *cpu) {{\n" + body_sample[norm]
             shared_list.append((sh_name, sh_code))
 
     # Write shared header
@@ -268,6 +266,7 @@ def write_overlays_dedup(results: list[dict], out_dir: Path, prefix: str = "") -
         f"#ifndef {sh_guard}",
         f"#define {sh_guard}",
         f'#include "{hdr_name}"',
+        '#include "ps1_overlay.h"',
         "",
     ]
     for sh_name, _ in shared_list:
@@ -305,7 +304,7 @@ def write_overlays_dedup(results: list[dict], out_dir: Path, prefix: str = "") -
         ]
         local_funcs: list[tuple[int, str]] = []
         table_syms: list[tuple[int, str]] = []
-        for s, fn_code, norm in r["funcs"]:
+        for s, fn_code, norm, _ in r["funcs"]:
             if norm is not None and norm in shared_map:
                 sh_name = shared_map[norm]
                 c_lines.append(f"#define sub_{s:08X} {sh_name}")
