@@ -1,14 +1,21 @@
-DEVKITPRO   := C:/devkitPro
+ifeq ($(OS),Windows_NT)
+  DEVKITPRO ?= C:/devkitPro
+  EXE       := .exe
+else
+  DEVKITPRO ?= /opt/devkitpro
+  EXE       :=
+endif
+
 DEVKITARM   := $(DEVKITPRO)/devkitARM
 LIBCTRU     := $(DEVKITPRO)/libctru
 TOOLS_BIN   := $(DEVKITPRO)/tools/bin
 
-CC          := $(DEVKITARM)/bin/arm-none-eabi-gcc.exe
-CXX         := $(DEVKITARM)/bin/arm-none-eabi-g++.exe
-AS          := $(DEVKITARM)/bin/arm-none-eabi-gcc.exe
-3DSXTOOL    := $(TOOLS_BIN)/3dsxtool.exe
-PICASSO     := $(TOOLS_BIN)/picasso.exe
-BIN2S       := $(TOOLS_BIN)/bin2s.exe
+CC          := $(DEVKITARM)/bin/arm-none-eabi-gcc$(EXE)
+CXX         := $(DEVKITARM)/bin/arm-none-eabi-g++$(EXE)
+AS          := $(DEVKITARM)/bin/arm-none-eabi-gcc$(EXE)
+3DSXTOOL    := $(TOOLS_BIN)/3dsxtool$(EXE)
+PICASSO     := $(TOOLS_BIN)/picasso$(EXE)
+BIN2S       := $(TOOLS_BIN)/bin2s$(EXE)
 
 ROOT        := ../..
 BUILD_DIR   := $(ROOT)/build-3ds
@@ -19,11 +26,16 @@ EXE_SRC     := $(ROOT)/assets/disc1/SLPM_862.47
 VR_EXE_SRC  := $(ROOT)/assets/disc3/SLPM_862.49
 TARGET_NAME := mgs1
 
-HAS_VR      := $(if $(and $(wildcard $(VR_DIR)/vr_recomp_funcs.h),$(wildcard $(VR_EXE_SRC))),1,0)
+WITH_DISC3  ?= auto
+ifeq ($(WITH_DISC3),0)
+  HAS_VR    := 0
+else
+  HAS_VR    := $(if $(and $(wildcard $(VR_DIR)/vr_recomp_funcs.h),$(wildcard $(VR_EXE_SRC))),1,0)
+endif
 
 ARCH        := -march=armv6k -mtune=mpcore -mfpu=vfp -mfloat-abi=hard
 COMMON_DEF  := -D__3DS__ -DNEW3DS
-INCLUDES    := -Iinclude -I$(ROOT)/runtime -I$(RECOMP_DIR) -I$(RECOMP_DIR)/overlays -IC:/devkitPro/libctru/include
+INCLUDES    := -Iinclude -I$(ROOT)/runtime -I$(RECOMP_DIR) -I$(RECOMP_DIR)/overlays -I$(LIBCTRU)/include
 ifeq ($(HAS_VR),1)
 INCLUDES    += -I$(VR_DIR) -I$(VR_DIR)/overlays
 endif

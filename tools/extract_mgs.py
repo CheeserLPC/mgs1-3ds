@@ -13,6 +13,10 @@ SECTOR_SIZE = 2352
 USER_DATA_OFFSET = 24
 USER_DATA_SIZE = 2048
 EXPECTED_SHA256 = "4b8252b65953a02021486406cfcdca1c7670d1d1a8f3cf6e750ef6e360dc3a2f"
+EXPECTED_SHA256_MAP = {
+    "SLPM_862.47": "4b8252b65953a02021486406cfcdca1c7670d1d1a8f3cf6e750ef6e360dc3a2f",
+    "SLPM_862.49": "c370f8e41ec8fb78238bfe2ddbfc25a6d37ec8f0972c86ebfde075ecd4ee8dca",
+}
 
 
 def read_sector(f, lba: int) -> bytes:
@@ -95,10 +99,39 @@ def walk_iso_tree(f, lba: int, size: int, prefix: str = "") -> list[dict]:
     return all_entries
 
 
+def detect_disc_exe(bin_path: Path) -> str | None:
+    """Inspect an ISO9660 MODE2/2352 .bin and return its SLPM_862.47/.48/.49 executable name."""
+    try:
+        with open(bin_path, "rb") as f:
+            pvd = read_sector(f, 16)
+            if pvd[0] != 1 or pvd[1:6] != b"CD001":
+                return None
+            root_rec = pvd[156:190]
+            root_lba = struct.unpack_from("<I", root_rec, 2)[0]
+            root_size = struct.unpack_from("<I", root_rec, 10)[0]
+            entries = parse_dir_entries(read_extent(f, root_lba, root_size))
+            for e in entries:
+                if not e["is_dir"]:
+                    up = e["name"].upper()
+                    if up in ("SLPM_862.47", "SLPM_862.48", "SLPM_862.49"):
+                        return up
+    except OSError:
+        return None
+    except EOFError:
+        return None
+    return None
+
+
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Extract MGS1 Disc 1 executable and metadata.")
-    parser.add_argument("--bin", type=Path, default=None, help="Path to disc1 .bin file")
+    parser = argparse.ArgumentParser(description="Extract MGS1 Integral executable and metadata.")
+    parser.add_argument("--bin", type=Path, default=None, help="Path to disc .bin file")
     parser.add_argument("--out", type=Path, default=Path("assets/disc1"), help="Output directory")
+    parser.add_argument(
+        "--exe",
+        type=str,
+        default=None,
+        help="Executable name to extract (auto-detected between SLPM_862.47 and SLPM_862.49 if omitted)",
+    )
     args = parser.parse_args()
 
     bin_path = args.bin if args.bin else find_bin_file(Path("discs/disc1"))
@@ -117,6 +150,15 @@ def main() -> int:
 
         entries = walk_iso_tree(f, root_lba, root_size)
 
+        exe_name = args.exe.upper() if args.exe else None
+        if exe_name is None:
+            for cand in ("SLPM_862.47", "SLPM_862.49"):
+                if any(not e["is_dir"] and e["name"].upper() == cand for e in entries):
+                    exe_name = cand
+                    break
+        if exe_name is None:
+            exe_name = "SLPM_862.47"
+
         print(f"BIN: {bin_path}")
         print(f"Volume ID: {volume_id}")
         print(f"ISO9660 directory tree ({len(entries)} entries):")
@@ -125,7 +167,7 @@ def main() -> int:
             print(f"  {kind} {e['path']:32s} LBA={e['lba']:6d}  size={e['size']:10d}")
 
         extracted = {}
-        for target in ("SLPM_862.47", "SYSTEM.CNF"):
+        for target in (exe_name, "SYSTEM.CNF"):
             match = next((e for e in entries if not e["is_dir"] and e["name"].upper() == target), None)
             if match is None:
                 print(f"WARNING: {target} not found on disc", file=sys.stderr)
@@ -153,19 +195,20 @@ def main() -> int:
     meta_path = out_dir / "disc_info.json"
     meta_path.write_text(json.dumps(meta, indent=2) + "\n", encoding="utf-8")
 
-    slpm = extracted.get("SLPM_862.47")
+    slpm = extracted.get(exe_name)
     if not slpm:
-        print("ERROR: SLPM_862.47 was not extracted!", file=sys.stderr)
+        print(f"ERROR: {exe_name} was not extracted!", file=sys.stderr)
         return 1
-    if slpm["sha256"] != EXPECTED_SHA256:
+    expected = EXPECTED_SHA256_MAP.get(exe_name)
+    if expected and slpm["sha256"] != expected:
         print(
-            f"ERROR: SLPM_862.47 SHA-256 mismatch!\n"
+            f"ERROR: {exe_name} SHA-256 mismatch!\n"
             f"  got:      {slpm['sha256']}\n"
-            f"  expected: {EXPECTED_SHA256}",
+            f"  expected: {expected}",
             file=sys.stderr,
         )
         return 1
-    print("SHA-256 verification PASSED.")
+    print(f"SHA-256 verification PASSED ({exe_name}).")
     return 0
 
 

@@ -1,0 +1,11 @@
+.git
+assets/
+build-3ds/
+discs/
+src/recomp/
+src/recomp_disc3/
+*.bin
+*.cue
+*.3dsx
+*.cia
+*.elf
