@@ -231,7 +231,8 @@ def main() -> int:
     py = sys.executable
 
     if args.clean:
-        run_step("Cleaning previous build artifacts", [make_bin, "-C", "platform/3ds", f"DEVKITPRO={dkp.as_posix()}", "clean"])
+        print("\n==> Cleaning previous build artifacts", flush=True)
+        shutil.rmtree(ROOT / "build-3ds", ignore_errors=True)
 
     # 1. Disc 1 extract & lift
     if args.clean or not d1_exe.exists():
