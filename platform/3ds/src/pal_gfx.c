@@ -233,8 +233,8 @@ static const u8 kMorton8x8[8][8] = {
 
 static const u8 kRowBase32[8] = { 0, 1, 4, 5, 16, 17, 20, 21 };
 
-#define TEX_CACHE_SIZE 512
-#define TEX_HASH_SIZE  1024
+#define TEX_CACHE_SIZE 1024
+#define TEX_HASH_SIZE  2048
 
 typedef struct {
     bool    used;
@@ -248,6 +248,7 @@ typedef struct {
     u16     tex_w, tex_h;
     u16     px0, py0, px1, py1;
     s16     hash_next;
+    u32     entry_gen;
     u32     vram_gen;
     u32     last_used;
     float   inv_tw, inv_th;
@@ -263,19 +264,116 @@ static s16 sTexHash[TEX_HASH_SIZE];
 static bool sTexHashInit = false;
 static u32 sFrameCounter = 1;
 
-#define FAST_TEX_CAP  64
+#define FAST_TEX_CAP  256
 #define FAST_TEX_MASK (FAST_TEX_CAP - 1)
 typedef struct {
     u32      vram_gen;
-    u32      fast_gen;
+    u32      entry_gen;
     u16      tpage, clut, w, h;
     u8       u0, v0;
+    u8       tex_u0, tex_v0;
     s16      slot;
     C3D_Tex *tex;
     float    inv_tw, inv_th;
 } FastTexEntry;
 static FastTexEntry sFastTex[FAST_TEX_CAP];
-static u32          sFastTexGen = 1;
+
+#define OT_UV_CAP  256
+#define OT_UV_MASK (OT_UV_CAP - 1)
+typedef struct {
+    u32 gen;
+    u16 tpage;
+    u16 clut;
+    u8  min_u, min_v, max_u, max_v;
+} OtUvBound;
+static OtUvBound sOtUvBounds[OT_UV_CAP];
+static u32       sOtUvGen = 0;
+
+static void prescan_ot_uv_bounds(u32 ot_addr, const u8 *guest_ram)
+{
+    sOtUvGen++;
+    if (sOtUvGen == 0U) {
+        memset(sOtUvBounds, 0, sizeof(sOtUvBounds));
+        sOtUvGen = 1U;
+    }
+    u32 addr = ot_addr & 0x00FFFFFFU;
+    int safety = 0;
+    while (addr != 0x00FFFFFFU && safety < 65536) {
+        safety++;
+        u32 ram_off = addr & 0x001FFFFCU;
+        if (ram_off >= 0x00200000U - 4U) break;
+        u32 tag = *(const u32 *)(guest_ram + ram_off);
+        u32 next_addr = tag & 0x00FFFFFFU;
+        int len = (int)(tag >> 24);
+        if (len >= 7 && len <= 12 && (ram_off + 4U + (u32)len * 4U) <= 0x00200000U) {
+            const u32 *pkt = (const u32 *)(guest_ram + ram_off + 4U);
+            u8 cmd = (u8)(pkt[0] >> 24);
+            if (cmd >= 0x20U && cmd <= 0x3FU && (cmd & 0x04U)) {
+                bool is_gouraud = (cmd & 0x10U) != 0;
+                bool is_quad    = (cmd & 0x08U) != 0;
+                int stride = is_gouraud ? 3 : 2;
+                int need = is_quad ? (is_gouraud ? 12 : 9) : (is_gouraud ? 9 : 7);
+                if (len >= need) {
+                    u32 uv0 = pkt[2];
+                    u32 uv1 = pkt[2 + stride];
+                    u16 clut = (u16)(uv0 >> 16);
+                    u16 tpage = (u16)(uv1 >> 16) & 0x019FU;
+                    int tp = (tpage >> 7) & 3;
+                    if (tp >= 2) clut = 0;
+                    u8 umin = (u8)uv0, umax = umin;
+                    u8 vmin = (u8)(uv0 >> 8), vmax = vmin;
+                    u8 u1 = (u8)uv1, v1 = (u8)(uv1 >> 8);
+                    if (u1 < umin) umin = u1; else if (u1 > umax) umax = u1;
+                    if (v1 < vmin) vmin = v1; else if (v1 > vmax) vmax = v1;
+                    u32 uv2 = pkt[2 + stride * 2];
+                    u8 u2 = (u8)uv2, v2 = (u8)(uv2 >> 8);
+                    if (u2 < umin) umin = u2; else if (u2 > umax) umax = u2;
+                    if (v2 < vmin) vmin = v2; else if (v2 > vmax) vmax = v2;
+                    if (is_quad) {
+                        u32 uv3 = pkt[2 + stride * 3];
+                        u8 u3 = (u8)uv3, v3 = (u8)(uv3 >> 8);
+                        if (u3 < umin) umin = u3; else if (u3 > umax) umax = u3;
+                        if (v3 < vmin) vmin = v3; else if (v3 > vmax) vmax = v3;
+                    }
+                    u32 idx = ((u32)tpage << 8) ^ ((u32)clut * 2654435761U);
+                    idx = (idx ^ (idx >> 10) ^ (idx >> 20)) & OT_UV_MASK;
+                    for (int p = 0; p < 8; p++) {
+                        OtUvBound *b = &sOtUvBounds[(idx + (u32)p) & OT_UV_MASK];
+                        if (b->gen != sOtUvGen) {
+                            b->gen = sOtUvGen;
+                            b->tpage = tpage;
+                            b->clut = clut;
+                            b->min_u = umin; b->max_u = umax;
+                            b->min_v = vmin; b->max_v = vmax;
+                            break;
+                        }
+                        if (b->tpage == tpage && b->clut == clut) {
+                            if (umin < b->min_u) b->min_u = umin;
+                            if (umax > b->max_u) b->max_u = umax;
+                            if (vmin < b->min_v) b->min_v = vmin;
+                            if (vmax > b->max_v) b->max_v = vmax;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        if (next_addr == addr) break;
+        addr = next_addr;
+    }
+}
+
+static inline const OtUvBound *lookup_ot_uv_bound(u16 tpage, u16 clut)
+{
+    u32 idx = ((u32)tpage << 8) ^ ((u32)clut * 2654435761U);
+    idx = (idx ^ (idx >> 10) ^ (idx >> 20)) & OT_UV_MASK;
+    for (int p = 0; p < 8; p++) {
+        const OtUvBound *b = &sOtUvBounds[(idx + (u32)p) & OT_UV_MASK];
+        if (b->gen != sOtUvGen) return NULL;
+        if (b->tpage == tpage && b->clut == clut) return b;
+    }
+    return NULL;
+}
 
 static inline u32 fast_tex_idx(u16 tpage, u16 clut, u8 u0, u8 v0, u16 w, u16 h)
 {
@@ -296,22 +394,22 @@ static void ensure_tex_hash(void)
     }
     for (int i = 0; i < TEX_CACHE_SIZE; i++) {
         sTexCache[i].hash_next = -1;
+        sTexCache[i].entry_gen = 1;
     }
 }
 
-static inline u32 tex_hash_key(u16 tpage, u64 pal_hash, u8 u0, u8 v0, u16 w, u16 h)
+static inline u32 tex_hash_key(u16 tpage, u64 pal_hash)
 {
     u32 ph = (u32)(pal_hash ^ (pal_hash >> 32));
     u32 k = ((u32)tpage << 16) ^ ph;
-    k ^= ((u32)u0 << 24) | ((u32)v0 << 16) | ((u32)w << 8) | (u32)h;
     k *= 0x9E3779B1U;
-    return (k >> 22) & (TEX_HASH_SIZE - 1);
+    return (k >> 21) & (TEX_HASH_SIZE - 1);
 }
 
 static void tex_hash_remove(int slot)
 {
     TexCacheEntry *e = &sTexCache[slot];
-    u32 hkey = tex_hash_key(e->tpage, e->pal_hash, e->u0, e->v0, e->w, e->h);
+    u32 hkey = tex_hash_key(e->tpage, e->pal_hash);
     s16 *pp = &sTexHash[hkey];
     while (*pp >= 0) {
         if (*pp == slot) {
@@ -326,6 +424,9 @@ static void tex_hash_remove(int slot)
 static void invalidate_vram_rect_ex(int x, int y, int w, int h, bool is_zero_clear)
 {
     if (w <= 0 || h <= 0) return;
+    /* Pure 4-bit/8-bit CLUT palette uploads (16x1 or 256x1) are tracked via pal_hash,
+     * so they must not falsely dirty overlapping 256x256 texture pages. */
+    if (h == 1 && (w == 16 || w == 256)) return;
     int rx0 = x;
     int ry0 = y;
     int rx1 = x + w - 1;
@@ -456,7 +557,7 @@ static inline void set_zero_tile_bit(u32 *zero_tiles, u32 tile_idx, bool is_zero
 }
 
 static C3D_Tex *get_psx_texture(u16 tpage, u16 clut, u8 u0, u8 v0, u16 w, u16 h,
-                                float *out_inv_tw, float *out_inv_th)
+                                u8 *out_u0, u8 *out_v0, float *out_inv_tw, float *out_inv_th)
 {
     if (!sTexHashInit) ensure_tex_hash();
 
@@ -471,10 +572,13 @@ static C3D_Tex *get_psx_texture(u16 tpage, u16 clut, u8 u0, u8 v0, u16 w, u16 h,
 
     u32 fidx = fast_tex_idx(tpage, effective_clut, u0, v0, w, h);
     FastTexEntry *fe = &sFastTex[fidx];
-    if (fe->tex != NULL && fe->vram_gen == sVramGen && fe->fast_gen == sFastTexGen &&
+    if (fe->tex != NULL && fe->vram_gen == sVramGen &&
+        sTexCache[fe->slot].entry_gen == fe->entry_gen &&
         fe->tpage == tpage && fe->clut == effective_clut &&
         fe->u0 == u0 && fe->v0 == v0 && fe->w == w && fe->h == h) {
         sTexCache[fe->slot].last_used = sFrameCounter;
+        *out_u0     = fe->tex_u0;
+        *out_v0     = fe->tex_v0;
         *out_inv_tw = fe->inv_tw;
         *out_inv_th = fe->inv_th;
         return fe->tex;
@@ -534,46 +638,53 @@ static C3D_Tex *get_psx_texture(u16 tpage, u16 clut, u8 u0, u8 v0, u16 w, u16 h,
         if (pal_hash == 0ULL) pal_hash = 1ULL;
     }
 
-    u32 hkey = tex_hash_key(tpage, pal_hash, u0, v0, w, h);
+    u32 hkey = tex_hash_key(tpage, pal_hash);
 
     int match_slot = -1;
     for (s16 idx = sTexHash[hkey]; idx >= 0; idx = sTexCache[idx].hash_next) {
         TexCacheEntry *e = &sTexCache[idx];
-        if (e->used &&
-            e->tpage == tpage && e->pal_hash == pal_hash &&
-            e->u0 == u0 && e->v0 == v0 && e->w == w && e->h == h) {
-            if (!e->dirty) {
-                e->last_used = sFrameCounter;
-                fe->vram_gen = sVramGen;
-                fe->fast_gen = sFastTexGen;
-                fe->tpage    = tpage;
-                fe->clut     = effective_clut;
-                fe->u0       = u0;
-                fe->v0       = v0;
-                fe->w        = w;
-                fe->h        = h;
-                fe->slot     = idx;
-                fe->tex      = &e->tex;
-                fe->inv_tw   = e->inv_tw;
-                fe->inv_th   = e->inv_th;
-                *out_inv_tw  = e->inv_tw;
-                *out_inv_th  = e->inv_th;
+        if (e->used && e->tpage == tpage && e->pal_hash == pal_hash) {
+            if (!e->dirty &&
+                e->u0 <= u0 && e->v0 <= v0 &&
+                (u32)e->u0 + (u32)e->w >= (u32)u0 + (u32)w &&
+                (u32)e->v0 + (u32)e->h >= (u32)v0 + (u32)h) {
+                e->last_used  = sFrameCounter;
+                fe->vram_gen  = sVramGen;
+                fe->entry_gen = e->entry_gen;
+                fe->tpage     = tpage;
+                fe->clut      = effective_clut;
+                fe->u0        = u0;
+                fe->v0        = v0;
+                fe->w         = w;
+                fe->h         = h;
+                fe->tex_u0    = e->u0;
+                fe->tex_v0    = e->v0;
+                fe->slot      = idx;
+                fe->tex       = &e->tex;
+                fe->inv_tw    = e->inv_tw;
+                fe->inv_th    = e->inv_th;
+                *out_u0       = e->u0;
+                *out_v0       = e->v0;
+                *out_inv_tw   = e->inv_tw;
+                *out_inv_th   = e->inv_th;
                 return &e->tex;
             }
-            if (e->last_used == sFrameCounter || (sFrameCounter - e->last_used) <= 1U) {
-                /* Referenced by an active/in-flight frame; unlink so a fresh slot is used */
-                tex_hash_remove(idx);
+            if (e->dirty && e->u0 == u0 && e->v0 == v0 && e->w == w && e->h == h) {
+                if (e->last_used == sFrameCounter || (sFrameCounter - e->last_used) <= 1U) {
+                    /* Referenced by an active/in-flight frame; unlink so a fresh slot is used */
+                    tex_hash_remove(idx);
+                    break;
+                }
+                match_slot = idx;
                 break;
             }
-            match_slot = idx;
-            break;
         }
     }
 
     int slot = match_slot;
     if (slot < 0) {
-        /* Evict oldest unused slots if linear RAM is getting low (< 6 MB free) */
-        while (linearSpaceFree() < (6U * 1024U * 1024U)) {
+        /* Evict oldest unused slots if linear RAM is getting low (< 3 MB free) */
+        while (linearSpaceFree() < (3U * 1024U * 1024U)) {
             int evict = -1;
             u32 oldest = 0xFFFFFFFFU;
             for (int i = 0; i < TEX_CACHE_SIZE; i++) {
@@ -585,7 +696,7 @@ static C3D_Tex *get_psx_texture(u16 tpage, u16 clut, u8 u0, u8 v0, u16 w, u16 h,
                 }
             }
             if (evict < 0) break;
-            sFastTexGen++;
+            sTexCache[evict].entry_gen++;
             tex_hash_remove(evict);
             C3D_TexDelete(&sTexCache[evict].tex);
             sTexCache[evict].used = false;
@@ -609,7 +720,7 @@ static C3D_Tex *get_psx_texture(u16 tpage, u16 clut, u8 u0, u8 v0, u16 w, u16 h,
             return NULL;
         }
         if (sTexCache[slot].used) {
-            sFastTexGen++;
+            sTexCache[slot].entry_gen++;
             tex_hash_remove(slot);
         }
     }
@@ -622,21 +733,45 @@ static C3D_Tex *get_psx_texture(u16 tpage, u16 clut, u8 u0, u8 v0, u16 w, u16 h,
         e->zero_tiles_valid = false;
     }
     if (!e->used || e->tex_w != tw || e->tex_h != th) {
-        sFastTexGen++;
+        e->entry_gen++;
         if (e->used) {
             C3D_TexDelete(&e->tex);
             e->used = false;
         }
-        if (!C3D_TexInit(&e->tex, tw, th, GPU_RGBA5551)) {
-            static int s_oom_logs = 0;
-            if (s_oom_logs++ < 10) {
-                pal_3ds_log("[GFX] C3D_TexInit(%ux%u) FAILED! linFree=%u active=%d\n",
-                            tw, th, linearSpaceFree(), sActiveSlotCount);
+        while (!C3D_TexInit(&e->tex, tw, th, GPU_RGBA5551)) {
+            /* Linear RAM may be fragmented; evict oldest unused slots and retry */
+            int freed = 0;
+            for (int k = 0; k < 8; k++) {
+                int evict = -1;
+                u32 oldest = 0xFFFFFFFFU;
+                for (int i = 0; i < TEX_CACHE_SIZE; i++) {
+                    if (i != slot && sTexCache[i].used &&
+                        (sFrameCounter - sTexCache[i].last_used) > 1U &&
+                        sTexCache[i].last_used < oldest) {
+                        oldest = sTexCache[i].last_used;
+                        evict = i;
+                    }
+                }
+                if (evict < 0) break;
+                sTexCache[evict].entry_gen++;
+                tex_hash_remove(evict);
+                C3D_TexDelete(&sTexCache[evict].tex);
+                sTexCache[evict].used = false;
+                sTexCache[evict].tex_w = 0;
+                sTexCache[evict].tex_h = 0;
+                freed++;
             }
-            if (match_slot >= 0) {
-                tex_hash_remove(slot);
+            if (freed == 0) {
+                static int s_oom_logs = 0;
+                if (s_oom_logs++ < 10) {
+                    pal_3ds_log("[GFX] C3D_TexInit(%ux%u) FAILED! linFree=%u active=%d\n",
+                                tw, th, linearSpaceFree(), sActiveSlotCount);
+                }
+                if (match_slot >= 0) {
+                    tex_hash_remove(slot);
+                }
+                return NULL;
             }
-            return NULL;
         }
         C3D_TexSetFilter(&e->tex, GPU_NEAREST, GPU_NEAREST);
         C3D_TexSetWrap(&e->tex, GPU_CLAMP_TO_EDGE, GPU_CLAMP_TO_EDGE);
@@ -649,6 +784,17 @@ static C3D_Tex *get_psx_texture(u16 tpage, u16 clut, u8 u0, u8 v0, u16 w, u16 h,
     u32 tiles_y = th >> 3;
     u32 nz32 = 0;
     u16 nz16 = 0;
+
+    u32 pal4_pair[256];
+    if (tp == 0) {
+        for (int hi = 0; hi < 16; hi++) {
+            u32 hi_px = (u32)pal[hi] << 16;
+            u32 *row = &pal4_pair[hi << 4];
+            for (int lo = 0; lo < 16; lo++) {
+                row[lo] = (u32)pal[lo] | hi_px;
+            }
+        }
+    }
 
     for (u32 ty = 0; ty < tiles_y; ty++) {
         u16 base_py = (u16)(ty << 3);
@@ -681,20 +827,46 @@ static C3D_Tex *get_psx_texture(u16 tpage, u16 clut, u8 u0, u8 v0, u16 w, u16 h,
                     int shift = (u0 & 3) * 4;
                     u32 tile_nz = 0;
                     if (shift == 0) {
-                        for (int ly = 0; ly < 8; ly++) {
-                            const u16 *wp = &sVram[((size_t)((tpage_y + v0 + base_py + ly) & 511) << 10) + vx_base];
-                            u16 w0 = wp[0];
-                            u16 w1 = wp[1];
-                            u32 p01 = (u32)pal[w0 & 0xFU] | ((u32)pal[(w0 >> 4) & 0xFU] << 16);
-                            u32 p23 = (u32)pal[(w0 >> 8) & 0xFU] | ((u32)pal[w0 >> 12] << 16);
-                            u32 p45 = (u32)pal[w1 & 0xFU] | ((u32)pal[(w1 >> 4) & 0xFU] << 16);
-                            u32 p67 = (u32)pal[(w1 >> 8) & 0xFU] | ((u32)pal[w1 >> 12] << 16);
-                            int rb = kRowBase32[ly];
-                            tile32[rb + 0] = p01;
-                            tile32[rb + 2] = p23;
-                            tile32[rb + 8] = p45;
-                            tile32[rb + 10] = p67;
-                            tile_nz |= p01 | p23 | p45 | p67;
+                        int y0 = (tpage_y + v0 + base_py) & 511;
+                        if (y0 <= 504) {
+                            const u16 *vrow = &sVram[((size_t)y0 << 10) + vx_base];
+                            #define SWIZ4_ROW(RB) do { \
+                                u32 rw = (u32)vrow[0] | ((u32)vrow[1] << 16); \
+                                u32 p01 = pal4_pair[rw & 0xFFU]; \
+                                u32 p23 = pal4_pair[(rw >> 8) & 0xFFU]; \
+                                u32 p45 = pal4_pair[(rw >> 16) & 0xFFU]; \
+                                u32 p67 = pal4_pair[rw >> 24]; \
+                                tile32[(RB) + 0] = p01; \
+                                tile32[(RB) + 2] = p23; \
+                                tile32[(RB) + 8] = p45; \
+                                tile32[(RB) + 10] = p67; \
+                                tile_nz |= p01 | p23 | p45 | p67; \
+                                vrow += 1024; \
+                            } while (0)
+                            SWIZ4_ROW(0);
+                            SWIZ4_ROW(1);
+                            SWIZ4_ROW(4);
+                            SWIZ4_ROW(5);
+                            SWIZ4_ROW(16);
+                            SWIZ4_ROW(17);
+                            SWIZ4_ROW(20);
+                            SWIZ4_ROW(21);
+                            #undef SWIZ4_ROW
+                        } else {
+                            for (int ly = 0; ly < 8; ly++) {
+                                const u16 *vrow = &sVram[((size_t)((y0 + ly) & 511) << 10) + vx_base];
+                                u32 rw = (u32)vrow[0] | ((u32)vrow[1] << 16);
+                                u32 p01 = pal4_pair[rw & 0xFFU];
+                                u32 p23 = pal4_pair[(rw >> 8) & 0xFFU];
+                                u32 p45 = pal4_pair[(rw >> 16) & 0xFFU];
+                                u32 p67 = pal4_pair[rw >> 24];
+                                int rb = kRowBase32[ly];
+                                tile32[rb + 0] = p01;
+                                tile32[rb + 2] = p23;
+                                tile32[rb + 8] = p45;
+                                tile32[rb + 10] = p67;
+                                tile_nz |= p01 | p23 | p45 | p67;
+                            }
                         }
                     } else {
                         for (int ly = 0; ly < 8; ly++) {
@@ -885,20 +1057,24 @@ static C3D_Tex *get_psx_texture(u16 tpage, u16 clut, u8 u0, u8 v0, u16 w, u16 h,
         e->hash_next = sTexHash[hkey];
         sTexHash[hkey] = (s16)slot;
     }
-    fe->vram_gen = sVramGen;
-    fe->fast_gen = sFastTexGen;
-    fe->tpage    = tpage;
-    fe->clut     = effective_clut;
-    fe->u0       = u0;
-    fe->v0       = v0;
-    fe->w        = w;
-    fe->h        = h;
-    fe->slot     = (s16)slot;
-    fe->tex      = &e->tex;
-    fe->inv_tw   = e->inv_tw;
-    fe->inv_th   = e->inv_th;
-    *out_inv_tw  = e->inv_tw;
-    *out_inv_th  = e->inv_th;
+    fe->vram_gen  = sVramGen;
+    fe->entry_gen = e->entry_gen;
+    fe->tpage     = tpage;
+    fe->clut      = effective_clut;
+    fe->u0        = u0;
+    fe->v0        = v0;
+    fe->w         = w;
+    fe->h         = h;
+    fe->tex_u0    = e->u0;
+    fe->tex_v0    = e->v0;
+    fe->slot      = (s16)slot;
+    fe->tex       = &e->tex;
+    fe->inv_tw    = e->inv_tw;
+    fe->inv_th    = e->inv_th;
+    *out_u0       = e->u0;
+    *out_v0       = e->v0;
+    *out_inv_tw   = e->inv_tw;
+    *out_inv_th   = e->inv_th;
     return &e->tex;
 }
 
@@ -2316,16 +2492,44 @@ static int render_ot_packet_one(const u32 *pkt, int len)
                     fb_screen_to_uv(sx[k], sy[k], &fu[k], &fv[k]);
                 }
             } else {
+                u8 req_u0 = 0, req_v0 = 0;
+                u16 req_w = 256, req_h = 256;
+                u16 eff_tpage = tpage & 0x019FU;
+                u16 eff_clut = (((eff_tpage >> 7) & 3) >= 2) ? 0 : clut;
+                const OtUvBound *ub = lookup_ot_uv_bound(eff_tpage, eff_clut);
+                if (ub) {
+                    u8 bu0 = ub->min_u & ~7U;
+                    u8 bv0 = ub->min_v & ~7U;
+                    u16 bu1 = (u16)(((u32)ub->max_u + 8U) & ~7U);
+                    u16 bv1 = (u16)(((u32)ub->max_v + 8U) & ~7U);
+                    if (bu1 > 256U) bu1 = 256U;
+                    if (bv1 > 256U) bv1 = 256U;
+                    bool ok = true;
+                    for (int k = 0; k < nverts; k++) {
+                        if (pu[k] < bu0 || (u16)pu[k] >= bu1 || pv[k] < bv0 || (u16)pv[k] >= bv1) {
+                            ok = false;
+                            break;
+                        }
+                    }
+                    if (ok) {
+                        req_u0 = bu0;
+                        req_v0 = bv0;
+                        req_w  = bu1 - bu0;
+                        req_h  = bv1 - bv0;
+                    }
+                }
+                u8 tex_u0 = 0, tex_v0 = 0;
                 float inv_tw = 1.0f, inv_th = 1.0f;
-                tex = get_psx_texture(tpage, clut, 0, 0, 256, 256, &inv_tw, &inv_th);
+                tex = get_psx_texture(tpage, clut, req_u0, req_v0, req_w, req_h,
+                                      &tex_u0, &tex_v0, &inv_tw, &inv_th);
                 if (!tex) {
                     sStatTexDrop++;
                     return idx;
                 }
                 target_tev = 2;
                 for (int k = 0; k < nverts; k++) {
-                    fu[k] = (float)pu[k] * inv_tw;
-                    fv[k] = 1.0f - ((float)pv[k] * inv_th);
+                    fu[k] = (float)((int)pu[k] - (int)tex_u0) * inv_tw;
+                    fv[k] = 1.0f - ((float)((int)pv[k] - (int)tex_v0) * inv_th);
                 }
             }
         }
@@ -2542,24 +2746,15 @@ static int render_ot_packet_one(const u32 *pkt, int len)
                 emit_vbo_vtx_rgba(&v[5], x0, y1, rgba, u01, v01);
                 record_batch(start, 6, blend_mode, 3, tex);
             } else {
+                u8 tex_u0 = 0, tex_v0 = 0;
                 float inv_tw = 1.0f, inv_th = 1.0f;
-                C3D_Tex *tex = NULL;
-                float u_left, u_right, v_top, v_bot;
-                if ((rw >= 64U && rh >= 64U) &&
-                    (u32)u0 + (u32)rw <= 256U && (u32)v0 + (u32)rh <= 256U) {
-                    tex = get_psx_texture(sDrawTpage, clut, 0, 0, 256, 256, &inv_tw, &inv_th);
-                    u_left  = (float)u0 * inv_tw;
-                    u_right = (float)(u0 + rw) * inv_tw;
-                    v_top   = 1.0f - ((float)v0 * inv_th);
-                    v_bot   = 1.0f - ((float)(v0 + rh) * inv_th);
-                } else {
-                    tex = get_psx_texture(sDrawTpage, clut, u0, v0, rw, rh, &inv_tw, &inv_th);
-                    u_left  = 0.0f;
-                    u_right = (float)rw * inv_tw;
-                    v_top   = 1.0f;
-                    v_bot   = 1.0f - ((float)rh * inv_th);
-                }
+                C3D_Tex *tex = get_psx_texture(sDrawTpage, clut, u0, v0, rw, rh,
+                                               &tex_u0, &tex_v0, &inv_tw, &inv_th);
                 if (!tex) return idx;
+                float u_left  = (float)((int)u0 - (int)tex_u0) * inv_tw;
+                float u_right = (float)((int)u0 + (int)rw - (int)tex_u0) * inv_tw;
+                float v_top   = 1.0f - ((float)((int)v0 - (int)tex_v0) * inv_th);
+                float v_bot   = 1.0f - ((float)((int)v0 + (int)rh - (int)tex_v0) * inv_th);
                 int start = sVtxCount;
                 GfxVtx *v = vbo + start;
                 emit_vbo_vtx_rgba(&v[0], x0, y0, rgba, u_left,  v_top);
@@ -2703,6 +2898,8 @@ void pal_gfx_draw_ot(u32 ot_addr, const u8 *guest_ram)
         pal_gfx_begin_frame();
     }
 
+    prescan_ot_uv_bounds(ot_addr, guest_ram);
+
     u32 addr = ot_addr & 0x00FFFFFFU;
     u32 pkt_buf[64];
     int safety = 0;
@@ -2740,6 +2937,4 @@ void pal_gfx_draw_ot(u32 ot_addr, const u8 *guest_ram)
             pal_3ds_log("  -> first poly: %s\n", sFirstPolyInfo);
         }
     }
-
-
 }

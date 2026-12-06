@@ -661,94 +661,140 @@ static void xa_mix_sample(int16_t *out_l, int16_t *out_r)
 
 static inline int32_t rv_read(uint32_t base, uint32_t size, int32_t off)
 {
-    int32_t rel = (int32_t)((sReverbCur + (uint32_t)off) % size);
-    if (rel < 0) rel += (int32_t)size;
-    uint32_t a = base + (uint32_t)rel;
-    return (int16_t)(sSpuRam[a] | (sSpuRam[a + 1] << 8));
+    int32_t rel = (int32_t)sReverbCur + off;
+    int32_t sz = (int32_t)size;
+    while (rel < 0) rel += sz;
+    while (rel >= sz) rel -= sz;
+    return *(const int16_t *)(sSpuRam + base + (uint32_t)rel);
 }
 
 static inline void rv_write(uint32_t base, uint32_t size, int32_t off, int32_t v)
 {
-    int32_t rel = (int32_t)((sReverbCur + (uint32_t)off) % size);
-    if (rel < 0) rel += (int32_t)size;
-    uint32_t a = base + (uint32_t)rel;
-    int16_t s = clamp_s16(v);
-    sSpuRam[a] = (uint8_t)(s & 0xFF);
-    sSpuRam[a + 1] = (uint8_t)((s >> 8) & 0xFF);
+    int32_t rel = (int32_t)sReverbCur + off;
+    int32_t sz = (int32_t)size;
+    while (rel < 0) rel += sz;
+    while (rel >= sz) rel -= sz;
+    *(int16_t *)(sSpuRam + base + (uint32_t)rel) = clamp_s16(v);
 }
 
 #define RV_OFF(reg) ((int32_t)(SPU_REGU(reg) * 8u))
 
-/* One 22050 Hz reverb step. in_l/in_r are the summed reverb-enabled voices. */
-static void reverb_step(int32_t in_l, int32_t in_r)
+typedef struct {
+    uint32_t base, size;
+    int32_t vIIR, vWALL, vAPF1, vAPF2;
+    int32_t vC1, vC2, vC3, vC4;
+    int32_t vLIN, vRIN;
+    int32_t dAPF1, dAPF2;
+    int32_t mLSAME, mRSAME, dLSAME, dRSAME;
+    int32_t mLDIFF, mRDIFF, dLDIFF, dRDIFF;
+    int32_t mLC1, mLC2, mLC3, mLC4;
+    int32_t mRC1, mRC2, mRC3, mRC4;
+    int32_t mLAPF1, mRAPF1, mLAPF2, mRAPF2;
+} RvParams;
+
+static void reverb_load_params(RvParams *rp)
 {
     uint32_t base = (SPU_REGU(0x1F801DA2u) * 8u) & (SPU_RAM_SIZE - 1u);
     if (base < 0x1000u) base = 0x1000u;
     uint32_t size = SPU_RAM_SIZE - base;
-    if (size < 64u) return;
-    size &= ~1u;
+    rp->base = base;
+    rp->size = (size >= 64u) ? (size & ~1u) : 0u;
+    rp->vIIR   = SPU_REG(0x1F801DC4u);
+    rp->vWALL  = SPU_REG(0x1F801DCEu);
+    rp->vAPF1  = SPU_REG(0x1F801DD0u);
+    rp->vAPF2  = SPU_REG(0x1F801DD2u);
+    rp->vC1    = SPU_REG(0x1F801DC6u);
+    rp->vC2    = SPU_REG(0x1F801DC8u);
+    rp->vC3    = SPU_REG(0x1F801DCAu);
+    rp->vC4    = SPU_REG(0x1F801DCCu);
+    rp->vLIN   = SPU_REG(0x1F801DFCu);
+    rp->vRIN   = SPU_REG(0x1F801DFEu);
+    rp->dAPF1  = RV_OFF(0x1F801DC0u);
+    rp->dAPF2  = RV_OFF(0x1F801DC2u);
+    rp->mLSAME = RV_OFF(0x1F801DD4u);
+    rp->mRSAME = RV_OFF(0x1F801DD6u);
+    rp->dLSAME = RV_OFF(0x1F801DE0u);
+    rp->dRSAME = RV_OFF(0x1F801DE2u);
+    rp->mLDIFF = RV_OFF(0x1F801DE4u);
+    rp->mRDIFF = RV_OFF(0x1F801DE6u);
+    rp->dLDIFF = RV_OFF(0x1F801DF0u);
+    rp->dRDIFF = RV_OFF(0x1F801DF2u);
+    rp->mLC1   = RV_OFF(0x1F801DD8u);
+    rp->mLC2   = RV_OFF(0x1F801DDCu);
+    rp->mLC3   = RV_OFF(0x1F801DE8u);
+    rp->mLC4   = RV_OFF(0x1F801DECu);
+    rp->mRC1   = RV_OFF(0x1F801DDAu);
+    rp->mRC2   = RV_OFF(0x1F801DDEu);
+    rp->mRC3   = RV_OFF(0x1F801DEAu);
+    rp->mRC4   = RV_OFF(0x1F801DEEu);
+    rp->mLAPF1 = RV_OFF(0x1F801DF4u);
+    rp->mRAPF1 = RV_OFF(0x1F801DF6u);
+    rp->mLAPF2 = RV_OFF(0x1F801DF8u);
+    rp->mRAPF2 = RV_OFF(0x1F801DFAu);
+}
+
+/* One 22050 Hz reverb step. in_l/in_r are the summed reverb-enabled voices. */
+static void reverb_step(const RvParams *rp, int32_t in_l, int32_t in_r)
+{
+    uint32_t base = rp->base;
+    uint32_t size = rp->size;
+    if (size == 0u) return;
     if (sReverbCur >= size) sReverbCur = 0;
 
-    int32_t vIIR   = SPU_REG(0x1F801DC4u);
-    int32_t vWALL  = SPU_REG(0x1F801DCEu);
-    int32_t vAPF1  = SPU_REG(0x1F801DD0u);
-    int32_t vAPF2  = SPU_REG(0x1F801DD2u);
-    int32_t vC1    = SPU_REG(0x1F801DC6u);
-    int32_t vC2    = SPU_REG(0x1F801DC8u);
-    int32_t vC3    = SPU_REG(0x1F801DCAu);
-    int32_t vC4    = SPU_REG(0x1F801DCCu);
-    int32_t vLIN   = SPU_REG(0x1F801DFCu);
-    int32_t vRIN   = SPU_REG(0x1F801DFEu);
-    int32_t dAPF1  = RV_OFF(0x1F801DC0u);
-    int32_t dAPF2  = RV_OFF(0x1F801DC2u);
+    int32_t vIIR   = rp->vIIR;
+    int32_t vWALL  = rp->vWALL;
+    int32_t vAPF1  = rp->vAPF1;
+    int32_t vAPF2  = rp->vAPF2;
 
-    int32_t lin = (in_l * vLIN) >> 15;
-    int32_t rin = (in_r * vRIN) >> 15;
+    int32_t lin = (in_l * rp->vLIN) >> 15;
+    int32_t rin = (in_r * rp->vRIN) >> 15;
 
     /* Same-side reflections */
-    int32_t mLSAME = RV_OFF(0x1F801DD4u), mRSAME = RV_OFF(0x1F801DD6u);
-    int32_t dLSAME = RV_OFF(0x1F801DE0u), dRSAME = RV_OFF(0x1F801DE2u);
-    int32_t t;
-    t = (lin + ((rv_read(base, size, dLSAME) * vWALL) >> 15) - rv_read(base, size, mLSAME - 2));
-    rv_write(base, size, mLSAME, ((t * vIIR) >> 15) + rv_read(base, size, mLSAME - 2));
-    t = (rin + ((rv_read(base, size, dRSAME) * vWALL) >> 15) - rv_read(base, size, mRSAME - 2));
-    rv_write(base, size, mRSAME, ((t * vIIR) >> 15) + rv_read(base, size, mRSAME - 2));
+    int32_t p, t;
+    p = rv_read(base, size, rp->mLSAME - 2);
+    t = lin + ((rv_read(base, size, rp->dLSAME) * vWALL) >> 15) - p;
+    rv_write(base, size, rp->mLSAME, ((t * vIIR) >> 15) + p);
+    p = rv_read(base, size, rp->mRSAME - 2);
+    t = rin + ((rv_read(base, size, rp->dRSAME) * vWALL) >> 15) - p;
+    rv_write(base, size, rp->mRSAME, ((t * vIIR) >> 15) + p);
 
     /* Different-side reflections */
-    int32_t mLDIFF = RV_OFF(0x1F801DE4u), mRDIFF = RV_OFF(0x1F801DE6u);
-    int32_t dLDIFF = RV_OFF(0x1F801DF0u), dRDIFF = RV_OFF(0x1F801DF2u);
-    t = (lin + ((rv_read(base, size, dRDIFF) * vWALL) >> 15) - rv_read(base, size, mLDIFF - 2));
-    rv_write(base, size, mLDIFF, ((t * vIIR) >> 15) + rv_read(base, size, mLDIFF - 2));
-    t = (rin + ((rv_read(base, size, dLDIFF) * vWALL) >> 15) - rv_read(base, size, mRDIFF - 2));
-    rv_write(base, size, mRDIFF, ((t * vIIR) >> 15) + rv_read(base, size, mRDIFF - 2));
+    p = rv_read(base, size, rp->mLDIFF - 2);
+    t = lin + ((rv_read(base, size, rp->dRDIFF) * vWALL) >> 15) - p;
+    rv_write(base, size, rp->mLDIFF, ((t * vIIR) >> 15) + p);
+    p = rv_read(base, size, rp->mRDIFF - 2);
+    t = rin + ((rv_read(base, size, rp->dLDIFF) * vWALL) >> 15) - p;
+    rv_write(base, size, rp->mRDIFF, ((t * vIIR) >> 15) + p);
 
     /* Early echo (comb filter) */
-    int32_t lout = ((vC1 * rv_read(base, size, RV_OFF(0x1F801DD8u))) >> 15) +
-                   ((vC2 * rv_read(base, size, RV_OFF(0x1F801DDCu))) >> 15) +
-                   ((vC3 * rv_read(base, size, RV_OFF(0x1F801DE8u))) >> 15) +
-                   ((vC4 * rv_read(base, size, RV_OFF(0x1F801DECu))) >> 15);
-    int32_t rout = ((vC1 * rv_read(base, size, RV_OFF(0x1F801DDAu))) >> 15) +
-                   ((vC2 * rv_read(base, size, RV_OFF(0x1F801DDEu))) >> 15) +
-                   ((vC3 * rv_read(base, size, RV_OFF(0x1F801DEAu))) >> 15) +
-                   ((vC4 * rv_read(base, size, RV_OFF(0x1F801DEEu))) >> 15);
+    int32_t lout = ((rp->vC1 * rv_read(base, size, rp->mLC1)) >> 15) +
+                   ((rp->vC2 * rv_read(base, size, rp->mLC2)) >> 15) +
+                   ((rp->vC3 * rv_read(base, size, rp->mLC3)) >> 15) +
+                   ((rp->vC4 * rv_read(base, size, rp->mLC4)) >> 15);
+    int32_t rout = ((rp->vC1 * rv_read(base, size, rp->mRC1)) >> 15) +
+                   ((rp->vC2 * rv_read(base, size, rp->mRC2)) >> 15) +
+                   ((rp->vC3 * rv_read(base, size, rp->mRC3)) >> 15) +
+                   ((rp->vC4 * rv_read(base, size, rp->mRC4)) >> 15);
 
     /* Late reverb: all-pass filter 1 */
-    int32_t mLAPF1 = RV_OFF(0x1F801DF4u), mRAPF1 = RV_OFF(0x1F801DF6u);
-    lout = clamp_s16(lout - ((vAPF1 * rv_read(base, size, mLAPF1 - dAPF1)) >> 15));
-    rout = clamp_s16(rout - ((vAPF1 * rv_read(base, size, mRAPF1 - dAPF1)) >> 15));
-    rv_write(base, size, mLAPF1, lout);
-    rv_write(base, size, mRAPF1, rout);
-    lout = clamp_s16(((lout * vAPF1) >> 15) + rv_read(base, size, mLAPF1 - dAPF1));
-    rout = clamp_s16(((rout * vAPF1) >> 15) + rv_read(base, size, mRAPF1 - dAPF1));
+    int32_t ap1l = rv_read(base, size, rp->mLAPF1 - rp->dAPF1);
+    int32_t ap1r = rv_read(base, size, rp->mRAPF1 - rp->dAPF1);
+    lout = clamp_s16(lout - ((vAPF1 * ap1l) >> 15));
+    rout = clamp_s16(rout - ((vAPF1 * ap1r) >> 15));
+    rv_write(base, size, rp->mLAPF1, lout);
+    rv_write(base, size, rp->mRAPF1, rout);
+    lout = clamp_s16(((lout * vAPF1) >> 15) + ap1l);
+    rout = clamp_s16(((rout * vAPF1) >> 15) + ap1r);
 
     /* Late reverb: all-pass filter 2 */
-    int32_t mLAPF2 = RV_OFF(0x1F801DF8u), mRAPF2 = RV_OFF(0x1F801DFAu);
-    lout = clamp_s16(lout - ((vAPF2 * rv_read(base, size, mLAPF2 - dAPF2)) >> 15));
-    rout = clamp_s16(rout - ((vAPF2 * rv_read(base, size, mRAPF2 - dAPF2)) >> 15));
-    rv_write(base, size, mLAPF2, lout);
-    rv_write(base, size, mRAPF2, rout);
-    lout = clamp_s16(((lout * vAPF2) >> 15) + rv_read(base, size, mLAPF2 - dAPF2));
-    rout = clamp_s16(((rout * vAPF2) >> 15) + rv_read(base, size, mRAPF2 - dAPF2));
+    int32_t ap2l = rv_read(base, size, rp->mLAPF2 - rp->dAPF2);
+    int32_t ap2r = rv_read(base, size, rp->mRAPF2 - rp->dAPF2);
+    lout = clamp_s16(lout - ((vAPF2 * ap2l) >> 15));
+    rout = clamp_s16(rout - ((vAPF2 * ap2r) >> 15));
+    rv_write(base, size, rp->mLAPF2, lout);
+    rv_write(base, size, rp->mRAPF2, rout);
+    lout = clamp_s16(((lout * vAPF2) >> 15) + ap2l);
+    rout = clamp_s16(((rout * vAPF2) >> 15) + ap2r);
 
     sReverbOutL = lout;
     sReverbOutR = rout;
@@ -760,6 +806,10 @@ static void reverb_step(int32_t in_l, int32_t in_r)
 static void mix_audio_frames(int16_t *out, int nframes)
 {
     bool do_reverb = sReverbOn;
+    RvParams rp;
+    if (do_reverb) {
+        reverb_load_params(&rp);
+    }
     int pos = 0;
     while (pos < nframes) {
         int chunk = nframes - pos;
@@ -784,34 +834,93 @@ static void mix_audio_frames(int16_t *out, int nframes)
             int32_t vr_gain = v->vol_r;
             uint32_t phase_step = (uint32_t)v->pitch << 4;
             bool use_rev = do_reverb && v->reverb;
+            bool steady_env = (v->adsr_phase == ADSR_SUSTAIN && v->sr >= 0x7F) ||
+                              (v->adsr_phase == ADSR_ATTACK && v->ar >= 0x7F);
 
-            for (int f = 0; f < chunk; f++) {
-                voice_step_adsr(v);
-                if (!v->active) break;
+            uint32_t phase_fp = v->phase_fp;
+            int32_t cur_s = v->cur_sample;
+            int32_t next_s = v->next_sample;
 
-                uint32_t frac = (v->phase_fp >> 1) & 0x7FFF;
-                int32_t samp = v->cur_sample +
-                               (((int32_t)(v->next_sample - v->cur_sample) * (int32_t)frac) >> 15);
-
-                int32_t env_samp = (samp * v->env_level) >> 15;
-                int32_t vl = (env_samp * vl_gain) >> 14;
-                int32_t vr = (env_samp * vr_gain) >> 14;
-
-                buf_l[f] += vl;
-                buf_r[f] += vr;
-                if (use_rev) {
-                    rev_l[f] += vl;
-                    rev_r[f] += vr;
+            if (steady_env) {
+                int32_t gl = (v->env_level * vl_gain) >> 14;
+                int32_t gr = (v->env_level * vr_gain) >> 14;
+                if (gl == 0 && gr == 0) {
+                    for (int f = 0; f < chunk; f++) {
+                        phase_fp += phase_step;
+                        while (phase_fp >= 0x10000u) {
+                            phase_fp -= 0x10000u;
+                            cur_s = next_s;
+                            next_s = voice_next_sample(vi, v);
+                            if (!v->active) break;
+                        }
+                        if (!v->active) break;
+                    }
+                } else if (use_rev) {
+                    for (int f = 0; f < chunk; f++) {
+                        int32_t frac = (int32_t)((phase_fp >> 1) & 0x7FFF);
+                        int32_t samp = cur_s + (((next_s - cur_s) * frac) >> 15);
+                        int32_t vl = (samp * gl) >> 15;
+                        int32_t vr = (samp * gr) >> 15;
+                        buf_l[f] += vl;
+                        buf_r[f] += vr;
+                        rev_l[f] += vl;
+                        rev_r[f] += vr;
+                        phase_fp += phase_step;
+                        while (phase_fp >= 0x10000u) {
+                            phase_fp -= 0x10000u;
+                            cur_s = next_s;
+                            next_s = voice_next_sample(vi, v);
+                            if (!v->active) break;
+                        }
+                        if (!v->active) break;
+                    }
+                } else {
+                    for (int f = 0; f < chunk; f++) {
+                        int32_t frac = (int32_t)((phase_fp >> 1) & 0x7FFF);
+                        int32_t samp = cur_s + (((next_s - cur_s) * frac) >> 15);
+                        buf_l[f] += (samp * gl) >> 15;
+                        buf_r[f] += (samp * gr) >> 15;
+                        phase_fp += phase_step;
+                        while (phase_fp >= 0x10000u) {
+                            phase_fp -= 0x10000u;
+                            cur_s = next_s;
+                            next_s = voice_next_sample(vi, v);
+                            if (!v->active) break;
+                        }
+                        if (!v->active) break;
+                    }
                 }
-
-                v->phase_fp += phase_step;
-                while (v->phase_fp >= 0x10000u) {
-                    v->phase_fp -= 0x10000u;
-                    v->cur_sample = v->next_sample;
-                    v->next_sample = voice_next_sample(vi, v);
+            } else {
+                for (int f = 0; f < chunk; f++) {
+                    voice_step_adsr(v);
                     if (!v->active) break;
+
+                    int32_t frac = (int32_t)((phase_fp >> 1) & 0x7FFF);
+                    int32_t samp = cur_s + (((next_s - cur_s) * frac) >> 15);
+
+                    int32_t env_samp = (samp * v->env_level) >> 15;
+                    int32_t vl = (env_samp * vl_gain) >> 14;
+                    int32_t vr = (env_samp * vr_gain) >> 14;
+
+                    buf_l[f] += vl;
+                    buf_r[f] += vr;
+                    if (use_rev) {
+                        rev_l[f] += vl;
+                        rev_r[f] += vr;
+                    }
+
+                    phase_fp += phase_step;
+                    while (phase_fp >= 0x10000u) {
+                        phase_fp -= 0x10000u;
+                        cur_s = next_s;
+                        next_s = voice_next_sample(vi, v);
+                        if (!v->active) break;
+                    }
                 }
             }
+            v->phase_fp = phase_fp;
+            v->cur_sample = (int16_t)cur_s;
+            v->next_sample = (int16_t)next_s;
         }
 
         for (int f = 0; f < chunk; f++) {
@@ -829,7 +938,7 @@ static void mix_audio_frames(int16_t *out, int nframes)
                     sReverbInLpR = (avg_r + sReverbInLpR) >> 1;
                     sReverbPrevOutL = sReverbOutL;
                     sReverbPrevOutR = sReverbOutR;
-                    reverb_step(clamp_s16(sReverbInLpL), clamp_s16(sReverbInLpR));
+                    reverb_step(&rp, clamp_s16(sReverbInLpL), clamp_s16(sReverbInLpR));
                     rout_l = (sReverbPrevOutL + sReverbOutL) >> 1;
                     rout_r = (sReverbPrevOutR + sReverbOutR) >> 1;
                 } else {
