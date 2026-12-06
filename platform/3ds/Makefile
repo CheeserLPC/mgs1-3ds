@@ -97,6 +97,22 @@ $(OBJ_DIR)/recomp/%.o: $(RECOMP_DIR)/%.c
 	@mkdir -p $(dir $@)
 	$(CC) $(filter-out -O2,$(CFLAGS_GAME)) -O3 -DPS1_INLINE_MEM -c $< -o $@
 
+$(OBJ_DIR)/overlays/ovl_s08c.o: $(RECOMP_DIR)/overlays/ovl_s08c.c
+	@mkdir -p $(dir $@)
+	$(CC) $(filter-out -O2,$(CFLAGS_GAME)) -O2 -DPS1_INLINE_MEM -c $< -o $@
+
+$(OBJ_DIR)/overlays/ovl_s08cr.o: $(RECOMP_DIR)/overlays/ovl_s08cr.c
+	@mkdir -p $(dir $@)
+	$(CC) $(filter-out -O2,$(CFLAGS_GAME)) -O2 -DPS1_INLINE_MEM -c $< -o $@
+
+$(OBJ_DIR)/overlays/ovl_s11e.o: $(RECOMP_DIR)/overlays/ovl_s11e.c
+	@mkdir -p $(dir $@)
+	$(CC) $(filter-out -O2,$(CFLAGS_GAME)) -O2 -DPS1_INLINE_MEM -c $< -o $@
+
+$(OBJ_DIR)/overlays/ovl_s11g.o: $(RECOMP_DIR)/overlays/ovl_s11g.c
+	@mkdir -p $(dir $@)
+	$(CC) $(filter-out -O2,$(CFLAGS_GAME)) -O2 -DPS1_INLINE_MEM -c $< -o $@
+
 $(OBJ_DIR)/overlays/%.o: $(RECOMP_DIR)/overlays/%.c
 	@mkdir -p $(dir $@)
 	$(CC) $(filter-out -O2,$(CFLAGS_GAME)) -Os -c $< -o $@

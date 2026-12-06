@@ -263,12 +263,25 @@ static s16 sTexHash[TEX_HASH_SIZE];
 static bool sTexHashInit = false;
 static u32 sFrameCounter = 1;
 
-static u32      sMruVramGen = 0;
-static u16      sMruTpage = 0, sMruClut = 0, sMruW = 0, sMruH = 0;
-static u8       sMruU0 = 0, sMruV0 = 0;
-static int      sMruSlot = -1;
-static C3D_Tex *sMruTex = NULL;
-static float    sMruInvTw = 1.0f, sMruInvTh = 1.0f;
+#define FAST_TEX_CAP  64
+#define FAST_TEX_MASK (FAST_TEX_CAP - 1)
+typedef struct {
+    u32      vram_gen;
+    u32      fast_gen;
+    u16      tpage, clut, w, h;
+    u8       u0, v0;
+    s16      slot;
+    C3D_Tex *tex;
+    float    inv_tw, inv_th;
+} FastTexEntry;
+static FastTexEntry sFastTex[FAST_TEX_CAP];
+static u32          sFastTexGen = 1;
+
+static inline u32 fast_tex_idx(u16 tpage, u16 clut, u8 u0, u8 v0, u16 w, u16 h)
+{
+    u32 k = ((u32)tpage << 16) ^ ((u32)clut * 2654435761U) ^ ((u32)u0 << 8) ^ (u32)v0 ^ ((u32)w << 4) ^ (u32)h;
+    return (k ^ (k >> 10) ^ (k >> 20)) & FAST_TEX_MASK;
+}
 
 static bool sScissorDirty = true;
 static bool sCachedScOn = false;
@@ -397,7 +410,7 @@ static void ensure_c3d_init(void)
 
     bool pool_ok = true;
     for (int i = 0; i < 3; i++) {
-        if (!C3D_TexInitVRAM(&sPoolTex[i], 256, 512, GPU_RGBA8)) {
+        if (!C3D_TexInitVRAM(&sPoolTex[i], 256, 512, GPU_RGB565)) {
             pool_ok = false;
             break;
         }
@@ -456,13 +469,15 @@ static C3D_Tex *get_psx_texture(u16 tpage, u16 clut, u8 u0, u8 v0, u16 w, u16 h,
     int tp = (tpage >> 7) & 3;
     u16 effective_clut = (tp >= 2) ? 0 : clut;
 
-    if (sMruTex != NULL && sMruVramGen == sVramGen &&
-        sMruTpage == tpage && sMruClut == effective_clut &&
-        sMruU0 == u0 && sMruV0 == v0 && sMruW == w && sMruH == h) {
-        sTexCache[sMruSlot].last_used = sFrameCounter;
-        *out_inv_tw = sMruInvTw;
-        *out_inv_th = sMruInvTh;
-        return sMruTex;
+    u32 fidx = fast_tex_idx(tpage, effective_clut, u0, v0, w, h);
+    FastTexEntry *fe = &sFastTex[fidx];
+    if (fe->tex != NULL && fe->vram_gen == sVramGen && fe->fast_gen == sFastTexGen &&
+        fe->tpage == tpage && fe->clut == effective_clut &&
+        fe->u0 == u0 && fe->v0 == v0 && fe->w == w && fe->h == h) {
+        sTexCache[fe->slot].last_used = sFrameCounter;
+        *out_inv_tw = fe->inv_tw;
+        *out_inv_th = fe->inv_th;
+        return fe->tex;
     }
 
     int tpage_x = (tpage & 0x0F) << 6;
@@ -529,19 +544,20 @@ static C3D_Tex *get_psx_texture(u16 tpage, u16 clut, u8 u0, u8 v0, u16 w, u16 h,
             e->u0 == u0 && e->v0 == v0 && e->w == w && e->h == h) {
             if (!e->dirty) {
                 e->last_used = sFrameCounter;
-                sMruVramGen = sVramGen;
-                sMruTpage   = tpage;
-                sMruClut    = effective_clut;
-                sMruU0      = u0;
-                sMruV0      = v0;
-                sMruW       = w;
-                sMruH       = h;
-                sMruSlot    = idx;
-                sMruTex     = &e->tex;
-                sMruInvTw   = e->inv_tw;
-                sMruInvTh   = e->inv_th;
-                *out_inv_tw = e->inv_tw;
-                *out_inv_th = e->inv_th;
+                fe->vram_gen = sVramGen;
+                fe->fast_gen = sFastTexGen;
+                fe->tpage    = tpage;
+                fe->clut     = effective_clut;
+                fe->u0       = u0;
+                fe->v0       = v0;
+                fe->w        = w;
+                fe->h        = h;
+                fe->slot     = idx;
+                fe->tex      = &e->tex;
+                fe->inv_tw   = e->inv_tw;
+                fe->inv_th   = e->inv_th;
+                *out_inv_tw  = e->inv_tw;
+                *out_inv_th  = e->inv_th;
                 return &e->tex;
             }
             if (e->last_used == sFrameCounter || (sFrameCounter - e->last_used) <= 1U) {
@@ -569,10 +585,7 @@ static C3D_Tex *get_psx_texture(u16 tpage, u16 clut, u8 u0, u8 v0, u16 w, u16 h,
                 }
             }
             if (evict < 0) break;
-            if (sMruSlot == evict) {
-                sMruTex = NULL;
-                sMruSlot = -1;
-            }
+            sFastTexGen++;
             tex_hash_remove(evict);
             C3D_TexDelete(&sTexCache[evict].tex);
             sTexCache[evict].used = false;
@@ -596,10 +609,7 @@ static C3D_Tex *get_psx_texture(u16 tpage, u16 clut, u8 u0, u8 v0, u16 w, u16 h,
             return NULL;
         }
         if (sTexCache[slot].used) {
-            if (sMruSlot == slot) {
-                sMruTex = NULL;
-                sMruSlot = -1;
-            }
+            sFastTexGen++;
             tex_hash_remove(slot);
         }
     }
@@ -612,10 +622,7 @@ static C3D_Tex *get_psx_texture(u16 tpage, u16 clut, u8 u0, u8 v0, u16 w, u16 h,
         e->zero_tiles_valid = false;
     }
     if (!e->used || e->tex_w != tw || e->tex_h != th) {
-        if (sMruSlot == slot) {
-            sMruTex = NULL;
-            sMruSlot = -1;
-        }
+        sFastTexGen++;
         if (e->used) {
             C3D_TexDelete(&e->tex);
             e->used = false;
@@ -878,19 +885,20 @@ static C3D_Tex *get_psx_texture(u16 tpage, u16 clut, u8 u0, u8 v0, u16 w, u16 h,
         e->hash_next = sTexHash[hkey];
         sTexHash[hkey] = (s16)slot;
     }
-    sMruVramGen = sVramGen;
-    sMruTpage   = tpage;
-    sMruClut    = effective_clut;
-    sMruU0      = u0;
-    sMruV0      = v0;
-    sMruW       = w;
-    sMruH       = h;
-    sMruSlot    = slot;
-    sMruTex     = &e->tex;
-    sMruInvTw   = e->inv_tw;
-    sMruInvTh   = e->inv_th;
-    *out_inv_tw = e->inv_tw;
-    *out_inv_th = e->inv_th;
+    fe->vram_gen = sVramGen;
+    fe->fast_gen = sFastTexGen;
+    fe->tpage    = tpage;
+    fe->clut     = effective_clut;
+    fe->u0       = u0;
+    fe->v0       = v0;
+    fe->w        = w;
+    fe->h        = h;
+    fe->slot     = (s16)slot;
+    fe->tex      = &e->tex;
+    fe->inv_tw   = e->inv_tw;
+    fe->inv_th   = e->inv_th;
+    *out_inv_tw  = e->inv_tw;
+    *out_inv_th  = e->inv_th;
     return &e->tex;
 }
 
@@ -1397,6 +1405,7 @@ void pal_gfx_end_frame(void)
         bool sub_sc_on = false;
         u16 sub_sc_l = 0, sub_sc_t = 0, sub_sc_r = 0, sub_sc_b = 0;
 
+        int max_mid_snaps = (sStatPoly > 64) ? 2 : 32;
         for (int bi = 0; bi < sBatchCount; bi++) {
             const DrawBatch *b = &sDrawBatches[bi];
             C3D_Tex *real_tex = b->tex;
@@ -1405,7 +1414,7 @@ void pal_gfx_end_frame(void)
             if (b->tex == FB_TEX_SENTINEL_PREV) {
                 real_tex = &sPoolTex[prev_slot];
             } else if (b->tex == FB_TEX_SENTINEL_CUR) {
-                if (snap_slot < 0 || (non_self_dirty && mid_snaps < 32)) {
+                if (snap_slot < 0 || (non_self_dirty && mid_snaps < max_mid_snaps)) {
                     int dst_slot = sScratchSlot;
                     C3D_FrameDrawOn(sPoolTarget[dst_slot]);
                     C3D_SetViewport(0, 0, 240, 400);
