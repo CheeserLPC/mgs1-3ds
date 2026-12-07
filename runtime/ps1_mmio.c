@@ -526,6 +526,24 @@ static void cd_chunk_store_locked(u32 base_lba, u32 count, const u8 *src) {
     memcpy(s_cd_chunks[pick].data, src, (size_t)count * 2352u);
 }
 
+static FILE *cd_open_disc_file(int disc_num, char *out_path, size_t out_sz) {
+    static const char *const kFmt[2] = {
+        "sdmc:/mgs1/disc%d.bin",
+        "sdmc:/3ds/mgs1/disc%d.bin",
+    };
+    for (int i = 0; i < 2; i++) {
+        char buf[64];
+        snprintf(buf, sizeof(buf), kFmt[i], disc_num);
+        FILE *f = fopen(buf, "rb");
+        if (f) {
+            if (out_path && out_sz > 0) snprintf(out_path, out_sz, "%s", buf);
+            return f;
+        }
+    }
+    if (out_path && out_sz > 0) snprintf(out_path, out_sz, kFmt[0], disc_num);
+    return NULL;
+}
+
 static void cd_prefetch_thread(void *arg) {
     (void)arg;
     while (!s_cd_pref_quit) {
@@ -563,9 +581,7 @@ static void cd_prefetch_thread(void *arg) {
             LightLock_Lock(&s_cd_io_lock);
             if (!g_mmio.cd_fp) {
                 int disc = (g_mmio.cd_disc_num >= 1 && g_mmio.cd_disc_num <= 3) ? g_mmio.cd_disc_num : 1;
-                char path[64];
-                snprintf(path, sizeof(path), "sdmc:/mgs1/disc%d.bin", disc);
-                g_mmio.cd_fp = fopen(path, "rb");
+                g_mmio.cd_fp = cd_open_disc_file(disc, NULL, 0);
                 s_cd_file_lba = 0xFFFFFFFFu;
             }
             if (g_mmio.cd_fp) {
@@ -639,8 +655,7 @@ void ps1_cd_set_disc(int disc_num) {
     }
     g_mmio.cd_disc_num = disc_num;
     char path[64];
-    snprintf(path, sizeof(path), "sdmc:/mgs1/disc%d.bin", disc_num);
-    g_mmio.cd_fp = fopen(path, "rb");
+    g_mmio.cd_fp = cd_open_disc_file(disc_num, path, sizeof(path));
     int opened = (g_mmio.cd_fp != NULL);
     LightLock_Unlock(&s_cd_io_lock);
     pal_3ds_log("[CD] Switched to %s (%s)\n", path, opened ? "ok" : "missing");
@@ -668,9 +683,7 @@ void ps1_cd_set_disc(int disc_num) {
 
 static int cd_disc_file_exists(int disc_num) {
     if (disc_num < 1 || disc_num > 3) return 0;
-    char path[64];
-    snprintf(path, sizeof(path), "sdmc:/mgs1/disc%d.bin", disc_num);
-    FILE *f = fopen(path, "rb");
+    FILE *f = cd_open_disc_file(disc_num, NULL, 0);
     if (f) {
         fclose(f);
         return 1;
@@ -733,8 +746,7 @@ static int cd_read_next_sector(Ps1Cpu *cpu) {
         LightLock_Lock(&s_cd_io_lock);
         if (!g_mmio.cd_fp) {
             int disc = (g_mmio.cd_disc_num >= 1 && g_mmio.cd_disc_num <= 3) ? g_mmio.cd_disc_num : 1;
-            snprintf(fail_path, sizeof(fail_path), "sdmc:/mgs1/disc%d.bin", disc);
-            g_mmio.cd_fp = fopen(fail_path, "rb");
+            g_mmio.cd_fp = cd_open_disc_file(disc, fail_path, sizeof(fail_path));
             s_cd_file_lba = 0xFFFFFFFFu;
             if (!g_mmio.cd_fp) {
                 open_failed = 1;

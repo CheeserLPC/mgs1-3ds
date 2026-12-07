@@ -564,7 +564,19 @@ static void render_disc_ui(u8 *fb, const DiscUiAssets *a,
     /* 4. Bottom Status & Countdown Footer */
     fill_rect(fb, 14, 196, FB_W - 28, 1, 34, 110, 96);
 
+    bool any_avail = avail[0] || avail[1] || avail[2];
     char status_buf[64];
+    if (!any_avail) {
+        const char *msg = "NO DISCS FOUND - PUT disc1.bin IN /mgs1/";
+        int mw = measure_text_mgs(a, msg);
+        draw_text_mgs(fb, a, (FB_W - mw) / 2, 202, msg, 250, 125, 105, true);
+
+        const char *hint = "OR /3ds/mgs1/    PRESS HOME TO EXIT";
+        int hw = measure_text_mgs(a, hint);
+        draw_text_mgs(fb, a, (FB_W - hw) / 2, 221, hint, 195, 145, 130, false);
+        return;
+    }
+
     if (confirming) {
         snprintf(status_buf, sizeof(status_buf), "BOOTING DISC %d...", sel);
         int sw_px = measure_text_mgs(a, status_buf);
@@ -836,17 +848,24 @@ int pal_disc_selector_run(void)
     char first_path[64] = { 0 };
 
     for (int i = 0; i < 3; i++) {
-        char path[64];
-        snprintf(path, sizeof(path), "sdmc:/mgs1/disc%d.bin", i + 1);
-        FILE *f = fopen(path, "rb");
-        if (f) {
-            fclose(f);
-            avail[i] = true;
-            if (avail_count == 0) {
-                first_avail = i + 1;
-                snprintf(first_path, sizeof(first_path), "%s", path);
+        static const char *const kDiscFmt[2] = {
+            "sdmc:/mgs1/disc%d.bin",
+            "sdmc:/3ds/mgs1/disc%d.bin",
+        };
+        for (int p = 0; p < 2; p++) {
+            char path[64];
+            snprintf(path, sizeof(path), kDiscFmt[p], i + 1);
+            FILE *f = fopen(path, "rb");
+            if (f) {
+                fclose(f);
+                avail[i] = true;
+                if (avail_count == 0) {
+                    first_avail = i + 1;
+                    snprintf(first_path, sizeof(first_path), "%s", path);
+                }
+                avail_count++;
+                break;
             }
-            avail_count++;
         }
     }
 
@@ -855,7 +874,7 @@ int pal_disc_selector_run(void)
     int sel = first_avail;
     int max_frames  = (avail_count > 1) ? 300 : 120; /* 5s if multi-disc, 2s if single-disc */
     int auto_frames = max_frames;
-    bool timer_active = true;
+    bool timer_active = (avail_count > 0);
     bool confirmed = false;
     u32 frame_cnt = 0;
 
@@ -873,7 +892,7 @@ int pal_disc_selector_run(void)
         hidScanInput();
         u32 down = hidKeysDown();
 
-        if (down & (KEY_A | KEY_START)) {
+        if (avail_count > 0 && (down & (KEY_A | KEY_START))) {
             confirmed = true;
             break;
         }
@@ -908,7 +927,7 @@ int pal_disc_selector_run(void)
                 int local_y = (ty - 44) % 50;
                 if (idx >= 0 && idx < 3 && local_y < 42) {
                     int picked = idx + 1;
-                    if (avail[picked - 1] || avail_count == 0) {
+                    if (avail[picked - 1]) {
                         if (sel == picked && !timer_active) {
                             confirmed = true;
                             break;
@@ -917,7 +936,7 @@ int pal_disc_selector_run(void)
                         timer_active = false;
                     }
                 }
-            } else if (ty >= 196) {
+            } else if (avail_count > 0 && ty >= 196) {
                 confirmed = true;
                 break;
             }

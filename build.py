@@ -116,13 +116,13 @@ def discover_discs(explicit_paths: list[Path], disc1: Path | None, disc2: Path |
     candidates: list[Path] = []
     for p in explicit_paths:
         if p.is_dir():
-            candidates.extend(sorted(p.rglob("*.bin")))
+            candidates.extend(sorted(c for c in p.rglob("*") if c.is_file() and c.suffix.lower() == ".bin"))
         elif p.is_file():
             candidates.append(p)
 
     discs_dir = ROOT / "discs"
     if discs_dir.is_dir():
-        candidates.extend(sorted(discs_dir.rglob("*.bin")))
+        candidates.extend(sorted(c for c in discs_dir.rglob("*") if c.is_file() and c.suffix.lower() == ".bin"))
 
     seen: set[Path] = set()
     exe_to_disc = {"SLPM_862.47": 1, "SLPM_862.48": 2, "SLPM_862.49": 3}

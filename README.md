@@ -1,6 +1,6 @@
 # Metal Gear Solid: Integral — New 3DS Static Recompilation
 
-> **Status: Feature-Complete Beta (`v0.1.0-beta`)** — A native static recompilation of the PlayStation 1 game *Metal Gear Solid: Integral* (**Disc 1, Disc 2, and Disc 3 VR-Disc**) running on the **New Nintendo 3DS**. All three discs are unified into a single `.3dsx` / `.cia` and the game is **100% completable from start to finish** on New 3DS hardware—including all story stages, boss fights, 16-bit & 24-bit FMV cutscenes, Codec calls, automatic Disc 1 ↔ Disc 2 switching, full Disc 3 VR Missions, controller port swapping, and dual Memory Card saves.
+> **Status: Feature-Complete Beta (`v0.1.1-beta`)** — A native static recompilation of the PlayStation 1 game *Metal Gear Solid: Integral* (**Disc 1, Disc 2, and Disc 3 VR-Disc**) running on the **New Nintendo 3DS**. All three discs are unified into a single `.3dsx` / `.cia` and the game is **100% completable from start to finish** on New 3DS hardware—including all story stages, boss fights, 16-bit & 24-bit FMV cutscenes, Codec calls, automatic Disc 1 ↔ Disc 2 switching, full Disc 3 VR Missions, controller port swapping, and dual Memory Card saves.
 
 **No copyrighted game assets, prebuilt binaries, or lifted game C sources are included** in this repository—you must build from your own *legally obtained* MODE2/2352 `.bin` disc dumps of *Metal Gear Solid: Integral*.
 
