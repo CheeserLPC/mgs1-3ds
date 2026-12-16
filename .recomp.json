@@ -1,0 +1,30 @@
+{
+  "$schema": "https://recomp.fyi/schema/v1.json",
+  "game": "Metal Gear Solid: Integral",
+  "wikidata": "Q6582527",
+  "system": "PS1",
+  "type": "recomp",
+  "project": "mgs1-3ds",
+  "status": "playable",
+  "targets": [
+    "New 3DS"
+  ],
+  "approach": "Unified 3-disc static MIPS R3000A + GTE recompilation to native ARM11 C code for New Nintendo 3DS.",
+  "original": [
+    {
+      "region": "Japan",
+      "serial": "SLPM-86247"
+    },
+    {
+      "region": "Japan",
+      "serial": "SLPM-86249"
+    }
+  ],
+  "maintainers": [
+    {
+      "name": "CheeserLPC",
+      "link": "https://github.com/CheeserLPC"
+    }
+  ],
+  "notes": "Feature-Complete Beta for New 3DS — 100% completable across Disc 1, Disc 2, and Disc 3 (VR-Disc) with Hor+ 5:3 widescreen and PICA200 hardware rendering."
+}
